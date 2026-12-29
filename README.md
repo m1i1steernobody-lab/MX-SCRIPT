@@ -12,7 +12,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/m1i1steernobody-lab/MX-SCRIPT/
 
 ## Branding and saved message
 
-The menu and generated SSH banner use `By: @Misteerx`, the channel `https://t.me/PharaohNetArab`, and the saved Server Message `https://t.me/PharaohNet2`. The Server Message is stored in `/etc/mxscript/banner_identity.conf`; installer updates preserve that file, and fresh installations use the same URL as their default. The banner settings screen lets the owner change the message and Telegram contacts.
+The menu and generated SSH banner use `By: @Misteerx`, the channel `https://t.me/PharaohNetArab`, and the saved Server Message `https://t.me/PharaohNetArab`. The Server Message is stored in `/etc/mxscript/banner_identity.conf`; installer updates preserve that file, and fresh installations use the same URL as their default. The banner settings screen lets the owner change the message and Telegram contacts.
 
 The logo asset is `assets/misteerx-logo.png` and is used by the OpenVPN portal.
 

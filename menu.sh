@@ -59,7 +59,7 @@ SSH_BANNER_FILE="/etc/mxscript/bannerssh"
 BANNER_IDENTITY_CONF="$DB_DIR/banner_identity.conf"
 DEFAULT_BANNER_ADMIN_USERNAME="Misteerx"
 DEFAULT_BANNER_CHANNEL_USERNAME="PharaohNetArab"
-DEFAULT_SERVER_MESSAGE="https://t.me/PharaohNet2"
+DEFAULT_SERVER_MESSAGE="https://t.me/PharaohNetArab"
 SERVER_MESSAGE="$DEFAULT_SERVER_MESSAGE"
 DNSTT_SERVICE_FILE="/etc/systemd/system/dnstt.service"
 DNSTT_BINARY="/usr/local/bin/dnstt-server"
@@ -1802,7 +1802,7 @@ load_banner_identity() {
     local key value
     ADMIN_USERNAME="Misteerx"
     CHANNEL_USERNAME="PharaohNetArab"
-    SERVER_MESSAGE="https://t.me/PharaohNet2"
+    SERVER_MESSAGE="https://t.me/PharaohNetArab"
 
     if [[ -r "$BANNER_IDENTITY_CONF" ]]; then
         while IFS='=' read -r key value; do
@@ -1818,7 +1818,7 @@ load_banner_identity() {
     [[ "$ADMIN_USERNAME" =~ ^[A-Za-z][A-Za-z0-9_]{4,31}$ ]] || ADMIN_USERNAME="Misteerx"
     [[ "$CHANNEL_USERNAME" =~ ^[A-Za-z][A-Za-z0-9_]{4,31}$ ]] || CHANNEL_USERNAME="PharaohNetArab"
     SERVER_MESSAGE=${SERVER_MESSAGE//$'\r'/}
-    [[ -n "$SERVER_MESSAGE" ]] || SERVER_MESSAGE="https://t.me/PharaohNet2"
+    [[ -n "$SERVER_MESSAGE" ]] || SERVER_MESSAGE="https://t.me/PharaohNetArab"
 }
 
 escape_banner_html() {
