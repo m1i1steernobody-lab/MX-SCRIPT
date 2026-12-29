@@ -8,6 +8,7 @@ through the existing TLS/HTTP edge; no public Xray port or firewall rule is used
 import base64
 import grp
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -1120,6 +1121,78 @@ def _restore_config(backup, existed):
         XRAY_CONFIG.unlink()
 
 
+def _normalized_ip_address(value):
+    try:
+        address = ipaddress.ip_address(str(value).split("%", 1)[0])
+    except (TypeError, ValueError):
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def _server_ip_addresses():
+    try:
+        result = subprocess.run(
+            ["ip", "-j", "addr", "show"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return set()
+    if result.returncode != 0:
+        return set()
+    try:
+        interfaces = json.loads(result.stdout or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return set()
+    addresses = set()
+    if not isinstance(interfaces, list):
+        return addresses
+    for interface in interfaces:
+        for info in interface.get("addr_info", []):
+            address = _normalized_ip_address(info.get("local"))
+            if address is not None:
+                addresses.add(address)
+    return addresses
+
+
+def _ssh_connection_uses_this_server(ssh_connection=None, server_addresses=None):
+    if ssh_connection is None:
+        ssh_connection = os.environ.get("SSH_CONNECTION", "")
+    fields = str(ssh_connection).split()
+    if len(fields) < 4:
+        return False
+    peer = _normalized_ip_address(fields[0])
+    local_endpoint = _normalized_ip_address(fields[2])
+    if peer is None:
+        return False
+    if peer.is_loopback or peer == local_endpoint:
+        return True
+    if server_addresses is None:
+        server_addresses = _server_ip_addresses()
+    local_addresses = {
+        address
+        for address in (_normalized_ip_address(value) for value in server_addresses)
+        if address is not None
+    }
+    return peer in local_addresses
+
+
+def _assert_xray_apply_session_safe(
+    xray_will_restart, ssh_connection=None, server_addresses=None
+):
+    if xray_will_restart and _ssh_connection_uses_this_server(
+        ssh_connection, server_addresses
+    ):
+        raise XrayManagerError(
+            "This SSH session appears to be routed through this VPS. Applying an Xray "
+            "change restarts Xray and would disconnect it. Turn off the Xray tunnel, "
+            "reconnect directly to the VPS, then try again. No files were changed."
+        )
+
+
 def _apply_clients(state, clients, start_xray=True):
     previous_clients = _read_clients()
     _assert_current_config_is_managed(state, previous_clients)
@@ -1174,6 +1247,9 @@ def _apply_clients(state, clients, start_xray=True):
     )
     haproxy_changed = snapshots[HAPROXY_FILE] != next_haproxy.encode("utf-8")
     haproxy_mode = HAPROXY_FILE.stat().st_mode & 0o777
+    _assert_xray_apply_session_safe(
+        xray_was_active and (xray_changed or start_xray)
+    )
     xray_touched = False
     try:
         _write_json(STATE_FILE, next_state, mode=0o600)
@@ -1798,6 +1874,98 @@ def remove_feature():
         pass
 
 
+
+# ─── MXT_UI: MISTER X theme for the interactive menu (display only) ─────
+_TC = sys.stdout.isatty()
+def _c(r, g, b): return "\033[38;2;{};{};{}m".format(r, g, b) if _TC else ""
+_R = "\033[0m" if _TC else ""; _B = "\033[1m" if _TC else ""
+V1, V2, V3, V4 = _c(76, 29, 149), _c(124, 58, 237), _c(168, 85, 247), _c(206, 170, 255)
+SILVER, STEEL, DIM = _c(236, 234, 246), _c(160, 154, 184), _c(92, 84, 120)
+OK, WARN, BAD = _c(94, 245, 190), _c(255, 196, 92), _c(255, 72, 120)
+CHIP = "\033[48;2;88;28;135m" if _TC else ""
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+def _box_width():
+    try:
+        cols = shutil.get_terminal_size((68, 24)).columns
+    except Exception:
+        cols = 68
+    return max(24, min(64, cols - 4))
+
+def _vis(s): return len(_ANSI.sub("", s))
+
+def _fit(s, n):
+    if _vis(s) <= n: return s
+    plain = _ANSI.sub("", s)
+    return plain[: max(0, n - 3)] + "..."
+
+def ui_top(color=None): print("  {}╭{}╮{}".format(color or V2, "─" * _box_width(), _R))
+def ui_bot(color=None): print("  {}╰{}╯{}".format(color or V2, "─" * _box_width(), _R))
+def ui_div(): print("  {}│{}{}{}│{}".format(V2, DIM, "┈" * _box_width(), V2, _R))
+
+def ui_row(text, color=None):
+    w = _box_width(); text = _fit(text, w - 2)
+    print("  {}│{} {}{} {}│{}".format(color or V2, _R, text, " " * (w - 2 - _vis(text)), color or V2, _R))
+
+def ui_header(title, danger=False):
+    w = _box_width(); chip = "\033[48;2;120;20;60m" if (danger and _TC) else CHIP
+    badge = " {}{}{} ◆ {} {}".format(chip, _B, SILVER, _fit(title, w - 10), _R)
+    rest = max(0, w - _vis(badge) - 2)
+    print("  {}│{} {}{} {}│{}".format(V2, badge, BAD if danger else V3, "━" * rest, V2, _R))
+
+def ui_item(num, text, danger=False):
+    nc = BAD if danger else V3
+    ui_row("{}❮{}{}{:0>2}{}{}❯{} {}{}{}".format(V1, _B, nc, num, _R, V1, _R, SILVER, text, _R))
+
+def ui_kv(label, value, color=None):
+    ui_row("{}{:<8}{}› {}{}{}".format(V4, label, DIM, color or SILVER, value, _R))
+
+def ui_msg(kind, text):
+    icon, col, lab = {"ok": ("✔", OK, "DONE"), "warn": ("▲", WARN, "WARNING"),
+                      "info": ("◆", V4, "INFO")}.get(kind, ("✖", BAD, "ERROR"))
+    print("\n  {}{} {}{}{}  {}{}{}".format(col, icon, _B, lab, _R, SILVER, text, _R))
+
+def ui_note(text): print("  {}▸ {}{}{}".format(V3, STEEL, text, _R))
+
+def ui_link(title, link, note=""):
+    print("\n  {}◆ {}{}{}{}".format(V3, _B, SILVER, title, _R) + ("  {}{}{}".format(WARN, note, _R) if note else ""))
+    print("  {}{}{}".format(V4, link, _R))
+
+def ui_input(label):
+    return input("  {}╰─{}❯ {}{}{} {}❯{} ".format(V2, V3, V4, label, _R, V3, _R))
+
+def ui_status_rows():
+    if not STATE_FILE.exists():
+        ui_kv("STATUS", "Not installed", WARN); return
+    try:
+        state = _read_state(); clients = _read_clients()
+        xr = _check_service_active("xray.service")
+        tm = _check_service_active("mxscript-xray-expiry.timer")
+        ui_kv("DOMAIN", state["domain"])
+        ui_kv("CLIENTS", str(len(clients)))
+        ui_row("{}{:<8}{}› {}  {}".format(V4, "SERVICE", DIM,
+               ("{}●{} {}Xray{}".format(OK, _R, SILVER, _R) if xr else "{}○{} {}Xray{}".format(BAD, _R, DIM, _R)),
+               ("{}●{} {}Expiry timer{}".format(OK, _R, SILVER, _R) if tm else "{}○{} {}Expiry timer{}".format(BAD, _R, DIM, _R))))
+        ui_kv("ROUTES", "VMess-WS/TLS · VLESS-WS/80 · WS/TLS · HTTPUpgrade", STEEL)
+    except XrayManagerError:
+        ui_kv("STATUS", "State needs manual review", BAD)
+
+def ui_menu():
+    if _TC: print("\033[2J\033[H", end="")
+    print()
+    ui_top(); ui_header("XRAY · VMESS / VLESS MANAGER"); ui_status_rows(); ui_bot()
+    ui_note("Client changes restart Xray and disconnect active tunnels; use direct SSH, not this VPS's Xray tunnel.")
+    print()
+    ui_top(); ui_header("CLIENTS")
+    ui_item(1, "Add client + share links"); ui_item(2, "List clients & policies")
+    ui_item(3, "Change expiry / max conn"); ui_item(4, "Remove client")
+    ui_bot(); print()
+    ui_top(); ui_header("SETUP")
+    ui_item(5, "Install managed inbounds"); ui_item(6, "Remove managed inbounds", danger=True)
+    ui_bot(); print()
+    ui_top(BAD); ui_item(0, "Back to main menu", danger=True); ui_bot(BAD)
+    print()
+
 def _status_text():
     if not STATE_FILE.exists():
         return "Not installed"
@@ -1819,14 +1987,14 @@ def _status_text():
 
 def _prompt_username():
     try:
-        return validate_username(input("Client name: "))
+        return validate_username(ui_input("client name"))
     except EOFError:
         return ""
 
 
 def _prompt_policy_value(label):
     try:
-        raw = input("{} (0 = unlimited/never): ".format(label)).strip()
+        raw = ui_input("{} (0 = unlimited)".format(label.lower())).strip()
     except EOFError:
         return None
     if not raw:
@@ -1862,47 +2030,41 @@ def main():
         print("Run this manager from the root MX-SCRIPT menu.")
         return 1
     while True:
-        print("\nMX-SCRIPT — Xray VMess/VLESS transports")
-        print("Status: {}".format(_status_text()))
-        print("1) Install managed Xray inbounds (VMess WS + VLESS WS/HTTPUpgrade)")
-        print("2) Add client, set expiry/max connections, and display share links")
-        print("3) List clients and current policies")
-        print("4) Set or change a client's expiry and max connections")
-        print("5) Remove client")
-        print("6) Remove managed inbounds (keep Xray-core installed)")
-        print("0) Back")
+        ui_menu()
         try:
-            choice = input("Select: ").strip()
+            choice = ui_input("select").strip()
         except EOFError:
             return 0
         try:
+            choice = choice.lstrip("0") or "0"
+            choice = {"1": "2", "2": "3", "3": "4", "4": "5", "5": "1"}.get(choice, choice)
             if choice == "0":
                 return 0
             if choice == "1":
                 if STATE_FILE.exists():
-                    print("The managed feature is already installed.")
+                    ui_msg("info", "The managed feature is already installed.")
                     continue
                 domain = detect_domain()
                 if not domain:
-                    domain = validate_domain(input("Your domain: "))
-                print("Domain: {}".format(domain))
-                print("Xray listens only on 127.0.0.1 ports {}, {}, {}, and {}.".format(
+                    domain = validate_domain(ui_input("your domain"))
+                ui_kv("DOMAIN", domain)
+                ui_note("Xray listens only on 127.0.0.1 ports {}, {}, {}, and {}.".format(
                     BACKEND_VMESS_PORT,
                     BACKEND_VLESS_PORT,
                     BACKEND_HTTPUPGRADE_PORT,
                     BACKEND_VLESS_WS_TLS_PORT,
                 ))
-                print("Nginx receives four exact paths; the new VLESS-WS-TLS route is limited to HTTPS on port 443.")
-                print("HAProxy sends only the separate cleartext VLESS-WS path on port 80 to Nginx.")
-                print("Other HTTP and raw SSH keep their existing WS-SSH/direct-SSH routes.")
-                print("VLESS-WS uses security=none on port 80: the client-to-edge hop is unencrypted.")
-                print("VLESS-WS-TLS uses TLS on port 443; the Xray backend remains loopback-only.")
-                print("Cloudflare documents port 80 and proxied WebSockets generally, but not this exact Xray setup or your zone; compatibility is unverified.")
-                if input("Install and reload Nginx/HAProxy? [y/N] ").strip().lower() != "y":
+                ui_note("Nginx receives four exact paths; the new VLESS-WS-TLS route is limited to HTTPS on port 443.")
+                ui_note("HAProxy sends only the separate cleartext VLESS-WS path on port 80 to Nginx.")
+                ui_note("Other HTTP and raw SSH keep their existing WS-SSH/direct-SSH routes.")
+                ui_note("VLESS-WS uses security=none on port 80: the client-to-edge hop is unencrypted.")
+                ui_note("VLESS-WS-TLS uses TLS on port 443; the Xray backend remains loopback-only.")
+                ui_note("Cloudflare documents port 80 and proxied WebSockets generally, but not this exact Xray setup or your zone; compatibility is unverified.")
+                if ui_input("install and reload Nginx/HAProxy? [y/N]").strip().lower() != "y":
                     continue
                 state = install_feature(domain)
-                print("Installed for {}.".format(state["domain"]))
-                print("Use option 2 to create UUIDs and share links for your own clients.")
+                ui_msg("ok", "Installed for {}.".format(state["domain"]))
+                ui_note("Use option 01 to create clients and share links.")
             elif choice == "2":
                 username = _prompt_username()
                 if not username:
@@ -1914,16 +2076,25 @@ def main():
                 if max_connections is None:
                     continue
                 links = add_client(username, expiry_days, max_connections)
-                print("Policy: {}".format(_client_policy_summary(_read_clients()[username])))
-                print("VMess-WS/TLS link (treat as a credential):\n{}".format(links["vmess"]))
-                print("VLESS-WS link, port 80/no TLS — client-to-edge traffic is unencrypted (treat as a credential):\n{}".format(links["vless"]))
-                print("VLESS-WS-TLS link on port 443 (treat as a credential):\n{}".format(links["vless_ws_tls"]))
-                print("VLESS-HTTPUpgrade link with TLS to the public edge (treat as a credential):\n{}".format(links["httpupgrade"]))
+                ui_msg("ok", "Client {} created".format(username))
+                ui_note("Policy: {}".format(_client_policy_summary(_read_clients()[username])))
+                ui_link("VMess · WS/TLS · 443", links["vmess"])
+                ui_link("VLESS · WS · 80", links["vless"], "no TLS")
+                ui_link("VLESS · WS/TLS · 443", links["vless_ws_tls"])
+                ui_link("VLESS · HTTPUpgrade/TLS · 443", links["httpupgrade"])
+                ui_note("Treat these links like passwords.")
             elif choice == "3":
                 state = _read_state()
                 clients = _normalize_clients(state, _read_clients())
+                print()
+                ui_top(); ui_header("CLIENTS · {}".format(len(clients)))
+                if not clients:
+                    ui_row("{}No clients yet.{}".format(STEEL, _R))
                 for username in sorted(clients):
-                    print("- {} | {}".format(username, _client_policy_summary(clients[username])))
+                    rec = clients[username]; mx = int(rec.get("max_connections", 0))
+                    ui_row("{}◆ {}{:<14}{} {}exp {}{} {}· max {}{}".format(V3, SILVER, username, _R, STEEL, SILVER,
+                           _format_client_expiry(rec), STEEL, SILVER, mx if mx else "∞") + _R)
+                ui_bot()
             elif choice == "4":
                 username = _prompt_username()
                 if username:
@@ -1934,20 +2105,25 @@ def main():
                     if max_connections is None:
                         continue
                     record = set_client_policy(username, expiry_days, max_connections)
-                    print("Updated policy for {}: {}".format(username, _client_policy_summary(record)))
+                    ui_msg("ok", "Updated {}: {}".format(username, _client_policy_summary(record)))
             elif choice == "5":
                 username = _prompt_username()
                 if username:
                     remove_client(username)
-                    print("Removed the client's VMess, VLESS-WS, VLESS-WS-TLS, and VLESS-HTTPUpgrade IDs.")
+                    ui_msg("ok", "Client removed from all 4 Xray routes.")
             elif choice == "6":
-                if input("Remove managed inbounds plus their Nginx and HAProxy routes? [y/N] ").strip().lower() == "y":
+                if ui_input("remove managed inbounds + Nginx/HAProxy routes? [y/N]").strip().lower() == "y":
                     remove_feature()
-                    print("Managed inbounds and routes removed. Xray-core remains installed but disabled.")
+                    ui_msg("ok", "Managed inbounds removed. Xray-core stays installed (disabled).")
             else:
-                print("Choose 0–6.")
+                ui_msg("warn", "Choose 0–6.")
         except (XrayManagerError, OSError, subprocess.SubprocessError, ValueError) as exc:
-            print("[ERROR] {}".format(exc))
+            ui_msg("error", str(exc))
+        if choice != "0":
+            try:
+                ui_input("press Enter to continue")
+            except EOFError:
+                return 0
 
 
 if __name__ == "__main__":

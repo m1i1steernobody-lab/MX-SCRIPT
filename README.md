@@ -26,7 +26,9 @@ The logo asset is `assets/misteerx-logo.png` and is used by the OpenVPN portal.
 
 ## Optional Xray manager
 
-Open main-menu option **23** to manage the optional Xray feature. The manager can install managed inbounds, add and remove clients, list policies, and update a client's expiry and concurrent-connection cap. It generates fresh UUIDs and random paths for new clients; runtime client profiles are kept on the server and are not part of this repository.
+Open main-menu option **14** in the MISTER X theme to manage the optional Xray feature. Without the theme, the original menu uses option **23**. The manager can install managed inbounds, add and remove clients, list policies, and update a client's expiry and concurrent-connection cap. It generates fresh UUIDs and random paths for new clients; runtime client profiles are kept on the server and are not part of this repository.
+
+Adding or changing clients may restart Xray and disconnect its active tunnels. Connect to the VPS directly over SSH before applying changes; the manager blocks changes when it detects that the SSH session appears to be routed through the same VPS. Detection may not identify every possible tunnel or proxy route.
 
 The four Xray listeners bind only to `127.0.0.1` on separate local ports. Nginx routes each generated path exactly to its corresponding listener. VMess-WS-TLS, VLESS-WS-TLS, and VLESS-HTTPUpgrade use TLS over HTTPS on port 443; VLESS-WS without TLS uses port 80, and HAProxy sends only its exact generated request path to Nginx. VLESS links use the standard `encryption=none` parameter; the VLESS-WS profile with `security=none` is an unencrypted client-to-edge hop. Other HTTP/WebSocket traffic continues to the existing WS-to-SSH bridge, and raw SSH continues directly to sshd. Cloudflare's generic WebSocket support does not verify this exact Xray route or zone configuration; compatibility remains unverified.
 

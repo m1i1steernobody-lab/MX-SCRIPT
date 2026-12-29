@@ -2757,7 +2757,7 @@ domain_cert_menu() {
     mx_menu1 "[ 0]" "Return"
     mx_box_bot
     echo
-    read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" dc_choice
+    read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" dc_choice
 
     case "$dc_choice" in
         1)
@@ -3615,7 +3615,7 @@ edit_user() {
         mx_menu1 "[ 0]" "Finish Editing"
         mx_box_bot
         echo
-        if ! read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" edit_choice; then
+        if ! read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" edit_choice; then
             echo
             return
         fi
@@ -5129,7 +5129,7 @@ backup_data_menu() {
         mx_menu1 "[ 0]" "Return to Main Menu"
         mx_box_bot
         echo
-        read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" b_choice
+        read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" b_choice
         case $b_choice in
             1) mx_run_action backup_user_data ;;
             2) mx_run_action auto_backup_connect_bot ;;
@@ -6564,6 +6564,7 @@ write_haproxy_edge_config() {
             return 1
         fi
         xray_manager="$MX_LIB_DIR/mx_xray_manager.py"
+        [[ -r "$xray_manager" ]] || xray_manager="/usr/local/lib/mx-script/mx_xray_manager.py"
         [[ -r "$xray_manager" ]] || xray_manager="$MX_MENU_SOURCE_DIR/mx_xray_manager.py"
         if [[ ! -r "$xray_manager" ]]; then
             echo "[ERROR] Xray state exists but its manager is unavailable; HAProxy was not regenerated." >&2
@@ -6613,9 +6614,8 @@ defaults
 
 # ====================================================================
 # TIER 1: PORT ${EDGE_PUBLIC_HTTP_PORT} (Cleartext WS Payloads & Raw SSH)
-# Other HTTP/WS payloads keep the default route to the WS-to-SSH bridge. If
-# Xray is installed, only its generated VLESS-WS request path is sent to Nginx.
-# Raw SSH (SSH-2.0-...) still goes directly to sshd.
+# Xray's generated VLESS-WS paths use an exact Nginx route; other HTTP/WS
+# payloads keep the existing WS-to-SSH bridge route, while raw SSH goes direct.
 # ====================================================================
 frontend port_80_edge
     bind *:${EDGE_PUBLIC_HTTP_PORT}
@@ -6626,7 +6626,6 @@ frontend port_80_edge
     # every new connection.
     tcp-request inspect-delay 500ms
 ${xray_haproxy_route}
-
     acl is_ssh payload(0,7) -m bin 5353482d322e30
 
     tcp-request content accept if is_ssh
@@ -6960,7 +6959,7 @@ edge_public_port_menu() {
         mx_menu1 "[ 0]" "Return"
         mx_box_bot
         echo
-        read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" port_choice
+        read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" port_choice
 
         local new_http="$EDGE_PUBLIC_HTTP_PORT" new_tls="$EDGE_PUBLIC_TLS_PORT" force_apply=false
         case "$port_choice" in
@@ -8155,7 +8154,7 @@ nginx_proxy_menu() {
     mx_menu1 "[ 0]" "Return to Previous Menu"
     mx_box_bot
     echo
-    read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" choice
+    read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" choice
     
     case $choice in
         1) 
@@ -8597,7 +8596,7 @@ protocol_menu() {
         mx_menu1 "[ 0]" "Return to Main Menu"
         mx_box_bot
         echo
-        if ! read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" choice; then
+        if ! read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" choice; then
             echo
             return
         fi
@@ -9498,7 +9497,7 @@ traffic_monitor_menu() {
     mx_menu1 "[ 0]" "Return"
     mx_box_bot
     echo
-    read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" t_choice
+    read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" t_choice
 
     if [[ "$t_choice" != "0" && -z "$iface" ]]; then
         echo -e "\n${C_RED}No active default network interface was detected.${C_RESET}"
@@ -9566,7 +9565,7 @@ torrent_block_menu() {
     mx_menu1 "[ 0]" "Return"
     mx_box_bot
     echo
-    read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" b_choice
+    read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" b_choice
     
     case $b_choice in
         1)
@@ -9670,7 +9669,7 @@ ssh_banner_menu() {
         mx_menu1 "[ 0]" "Return to Main Menu"
         mx_box_bot
         echo
-        if ! read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" choice; then
+        if ! read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" choice; then
             echo
             return
         fi
@@ -9716,7 +9715,7 @@ auto_reboot_menu() {
     mx_menu1 "[ 0]" "Return"
     mx_box_bot
     echo
-    read -r -p "$(echo -e "${C_PROMPT}  Select an option: ${C_RESET}")" r_choice
+    read -r -p "${MX_SELECT_PROMPT:-  Select an option: }" r_choice
     
     case $r_choice in
         1)
@@ -9900,6 +9899,13 @@ main_menu() {
         esac
     done
 }
+
+MX_THEME_FILE="$MX_LIB_DIR/mx_theme.sh"
+if [[ ! -r "$MX_THEME_FILE" && -n "$MX_MENU_SOURCE_DIR" ]]; then
+    MX_THEME_FILE="$MX_MENU_SOURCE_DIR/mx_theme.sh"
+fi
+[[ -r "$MX_THEME_FILE" ]] && source "$MX_THEME_FILE"
+unset MX_THEME_FILE
 
 if [[ "$1" == "--install-setup" ]]; then
     initial_setup
