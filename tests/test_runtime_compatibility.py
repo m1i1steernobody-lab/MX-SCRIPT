@@ -78,7 +78,7 @@ printf '%s\n' "$BANNER_SERVER_MESSAGE"
             identity_file.write_text(
                 "ADMIN_USERNAME=Misteerx\n"
                 "CHANNEL_USERNAME=PharaohNetArab\n"
-                "SERVER_MESSAGE=https://t.me/PharaohNet2\n",
+                "SERVER_MESSAGE=https://example.com/custom-message\n",
                 encoding="utf-8",
             )
             result = subprocess.run(
@@ -88,7 +88,7 @@ printf '%s\n' "$BANNER_SERVER_MESSAGE"
                 check=False,
             )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(result.stdout, "https://t.me/PharaohNet2\n")
+        self.assertEqual(result.stdout, "https://example.com/custom-message\n")
 
 
 if __name__ == "__main__":
