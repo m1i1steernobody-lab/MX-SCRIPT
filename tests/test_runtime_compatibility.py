@@ -90,6 +90,38 @@ printf '%s\n' "$BANNER_SERVER_MESSAGE"
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(result.stdout, "https://example.com/custom-message\n")
 
+    def test_dashboard_domain_uses_legacy_config_and_defaults_when_missing(self):
+        script = r'''source "$1" --source-only
+EDGE_CERT_INFO_FILE="$2/edge_cert.conf"
+EDGE_CERT_INFO_FALLBACK_FILE="$3"
+dashboard_domain_display_value
+'''
+        with tempfile.TemporaryDirectory() as temp_dir:
+            primary_file = Path(temp_dir) / "edge_cert.conf"
+            fallback_file = Path(temp_dir) / "legacy-edge_cert.conf"
+            fallback_file.write_text(
+                "EDGE_CERT_MODE=certbot\nEDGE_DOMAIN=misterx-vps-88.loc.cc\n",
+                encoding="utf-8",
+            )
+            configured = subprocess.run(
+                ["bash", "-c", script, "--", str(MENU_SCRIPT), str(primary_file), str(fallback_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            fallback_file.unlink()
+            missing = subprocess.run(
+                ["bash", "-c", script, "--", str(MENU_SCRIPT), str(primary_file), str(fallback_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertEqual(configured.returncode, 0, configured.stderr + configured.stdout)
+        self.assertEqual(configured.stdout, "misterx-vps-88.loc.cc\n")
+        self.assertEqual(missing.returncode, 0, missing.stderr + missing.stdout)
+        self.assertEqual(missing.stdout, "None\n")
+
 
 if __name__ == "__main__":
     unittest.main()
