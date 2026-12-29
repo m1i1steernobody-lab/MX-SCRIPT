@@ -521,7 +521,7 @@ class XrayManagerTests(unittest.TestCase):
         self.assertIn('14 "Xray VMess/VLESS"', theme)
         self.assertIn('17 "Block Torrent"', theme)
         self.assertIn("_assert_xray_apply_session_safe", manager_source)
-        self.assertIn("use direct SSH", manager_source)
+        self.assertIn("no Xray restart", manager_source)
         self.assertIn("[23]", menu)
         self.assertIn("23) xray_manager_menu", menu)
         self.assertIn("--render-haproxy-vless-ws-route", menu)
