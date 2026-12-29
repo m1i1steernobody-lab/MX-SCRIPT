@@ -2028,7 +2028,7 @@ while true; do
     while read -r ssh_pid ssh_comm ssh_args; do
         [[ "$ssh_pid" =~ ^[0-9]+$ ]] || continue
         [[ "$ssh_comm" == "sshd" || "$ssh_comm" == "sshd-session" ]] || continue
-        if [[ "$ssh_args" =~ ^(sshd|sshd-session):[[:space:]]+([A-Za-z0-9_][A-Za-z0-9_.-]{0,31})@(notty|pts/[^[:space:]]+|tty[^[:space:]]*)$ ]]; then
+        if [[ "$ssh_args" =~ ^(sshd|sshd-session):[[:space:]]+([A-Za-z0-9_][A-Za-z0-9_.-]{0,31})(@(notty|pts/[^[:space:]]+|tty[^[:space:]]*))?[[:space:]]*$ ]]; then
             ssh_user=${BASH_REMATCH[2]}
             if [[ -n "${managed_user_lookup[$ssh_user]+x}" ]]; then
                 session_pids["$ssh_user"]+="$ssh_pid "
@@ -8283,7 +8283,7 @@ refresh_ssh_session_cache() {
     while read -r ssh_pid ssh_comm ssh_args; do
         [[ "$ssh_pid" =~ ^[0-9]+$ ]] || continue
         [[ "$ssh_comm" == "sshd" || "$ssh_comm" == "sshd-session" ]] || continue
-        if [[ "$ssh_args" =~ ^(sshd|sshd-session):[[:space:]]+([A-Za-z0-9_][A-Za-z0-9_.-]{0,31})@(notty|pts/[^[:space:]]+|tty[^[:space:]]*)$ ]]; then
+        if [[ "$ssh_args" =~ ^(sshd|sshd-session):[[:space:]]+([A-Za-z0-9_][A-Za-z0-9_.-]{0,31})(@(notty|pts/[^[:space:]]+|tty[^[:space:]]*))?[[:space:]]*$ ]]; then
             ssh_user=${BASH_REMATCH[2]}
             if [[ -n "${managed_user_lookup[$ssh_user]+x}" ]]; then
                 session_pids["$ssh_user"]+="$ssh_pid "

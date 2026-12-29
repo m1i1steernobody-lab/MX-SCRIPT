@@ -52,6 +52,7 @@ XRAY_CONFIG = Path(
     os.environ.get("MX_XRAY_CONFIG_FILE", "/usr/local/etc/xray/config.json")
 )
 XRAY_BINARY = os.environ.get("MX_XRAY_BINARY", "/usr/local/bin/xray")
+XRAY_API_ADDR = os.environ.get("MX_XRAY_API_ADDR", "127.0.0.1:39130")
 EDGE_CONFIG_FILES = (
     Path(os.environ.get("MX_XRAY_EDGE_CONFIG", "/etc/mxscript/edge_cert.conf")),
     Path(os.environ.get("MX_XRAY_LEGACY_EDGE_CONFIG", "/etc/tdztunnel/edge_cert.conf")),
@@ -428,6 +429,8 @@ def build_server_config(
             },
         ],
         "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+        # MXT_HOT_APPLY: loopback-only API so clients are added/removed live
+        "api": {"tag": "mxscript-api", "listen": XRAY_API_ADDR, "services": ["HandlerService"]},
     }
 
 
@@ -1059,7 +1062,7 @@ def _new_client_paths(state, clients):
 
 def _assert_current_config_is_managed(state, clients):
     current = _load_json(XRAY_CONFIG)
-    if current != _expected_config(state, clients):
+    if _without_api(current) != _without_api(_expected_config(state, clients)):
         raise XrayManagerError(
             "The Xray config differs from MX-SCRIPT's managed version; no overwrite was made."
         )
@@ -1193,6 +1196,79 @@ def _assert_xray_apply_session_safe(
         )
 
 
+
+# ─── MXT_HOT_APPLY: change Xray users without restarting Xray ──────────────
+def _without_api(config):
+    if not isinstance(config, dict):
+        return config
+    return {k: v for k, v in config.items() if k != "api"}
+
+
+def _users_key(settings):
+    return "clients" if "clients" in settings else "users"
+
+
+def _without_users(config):
+    data = json.loads(json.dumps(_without_api(config)))
+    for inbound in data.get("inbounds", []):
+        settings = inbound.get("settings", {})
+        settings.pop("clients", None)
+        settings.pop("users", None)
+    return data
+
+
+def _api_is_live():
+    try:
+        r = subprocess.run([XRAY_BINARY, "api", "lsi", "-s", XRAY_API_ADDR],
+                           capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _hot_apply_possible(old_config, new_config):
+    """Only user lists change, and the running Xray already exposes the API."""
+    if not isinstance(old_config, dict) or "api" not in old_config:
+        return False
+    if _without_users(old_config) != _without_users(new_config):
+        return False
+    return _api_is_live()
+
+
+def _hot_apply_users(old_config, new_config):
+    old_in = {i["tag"]: i for i in old_config.get("inbounds", [])}
+    for inbound in new_config.get("inbounds", []):
+        tag = inbound["tag"]
+        settings = inbound.get("settings", {})
+        key = _users_key(settings)
+        new_users = {u["email"]: u for u in settings.get(key, [])}
+        old_settings = old_in.get(tag, {}).get("settings", {})
+        old_users = {u["email"]: u for u in old_settings.get(_users_key(old_settings), [])}
+        removed = [e for e in old_users if e not in new_users or old_users[e] != new_users[e]]
+        added = [new_users[e] for e in new_users if e not in old_users or old_users[e] != new_users[e]]
+        if removed:
+            r = subprocess.run([XRAY_BINARY, "api", "rmu", "-s", XRAY_API_ADDR, "-tag=" + tag] + removed,
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                raise XrayManagerError("Xray live remove failed on {}: {}".format(tag, (r.stderr or r.stdout).strip()[-300:]))
+        if added:
+            part = json.loads(json.dumps(inbound))
+            part["settings"][key] = added
+            fd, tmp = tempfile.mkstemp(prefix=".mxscript-xray-adu-", suffix=".json", dir=str(XRAY_CONFIG.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump({"inbounds": [part]}, handle)
+                r = subprocess.run([XRAY_BINARY, "api", "adu", "-s", XRAY_API_ADDR, tmp],
+                                   capture_output=True, text=True, timeout=30)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if r.returncode != 0:
+                raise XrayManagerError("Xray live add failed on {}: {}".format(tag, (r.stderr or r.stdout).strip()[-300:]))
+
+
 def _apply_clients(state, clients, start_xray=True):
     previous_clients = _read_clients()
     _assert_current_config_is_managed(state, previous_clients)
@@ -1240,7 +1316,9 @@ def _apply_clients(state, clients, start_xray=True):
         HAPROXY_FILE: _read_optional_bytes(HAPROXY_FILE),
     }
     xray_was_active = _check_service_active("xray.service")
-    xray_changed = _load_json(XRAY_CONFIG) != next_config
+    old_xray_config = _load_json(XRAY_CONFIG)
+    xray_changed = old_xray_config != next_config
+    hot_apply = xray_was_active and _hot_apply_possible(old_xray_config, next_config)
     nginx_changed = (
         snapshots[NGINX_SNIPPET] != next_snippet.encode("utf-8")
         or snapshots[NGINX_LIMITS_FILE] != next_limits.encode("utf-8")
@@ -1248,7 +1326,7 @@ def _apply_clients(state, clients, start_xray=True):
     haproxy_changed = snapshots[HAPROXY_FILE] != next_haproxy.encode("utf-8")
     haproxy_mode = HAPROXY_FILE.stat().st_mode & 0o777
     _assert_xray_apply_session_safe(
-        xray_was_active and (xray_changed or start_xray)
+        xray_was_active and not hot_apply and (xray_changed or start_xray)
     )
     xray_touched = False
     try:
@@ -1268,7 +1346,11 @@ def _apply_clients(state, clients, start_xray=True):
             _run(["nginx", "-t"], timeout=45)
         if haproxy_changed:
             _run(["haproxy", "-c", "-f", str(HAPROXY_FILE)], timeout=45)
-        if xray_changed or start_xray:
+        if hot_apply:
+            if xray_changed:
+                xray_touched = True
+                _hot_apply_users(old_xray_config, next_config)
+        elif xray_changed or start_xray:
             if xray_was_active or start_xray:
                 xray_touched = True
                 _run(["systemctl", "restart", "xray.service"], timeout=90)
@@ -1954,7 +2036,7 @@ def ui_menu():
     if _TC: print("\033[2J\033[H", end="")
     print()
     ui_top(); ui_header("XRAY · VMESS / VLESS MANAGER"); ui_status_rows(); ui_bot()
-    ui_note("Client changes restart Xray and disconnect active tunnels; use direct SSH, not this VPS's Xray tunnel.")
+    ui_note("Client changes apply live: no Xray restart, active tunnels stay connected.")
     print()
     ui_top(); ui_header("CLIENTS")
     ui_item(1, "Add client + share links"); ui_item(2, "List clients & policies")
