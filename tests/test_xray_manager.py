@@ -512,8 +512,16 @@ class XrayManagerTests(unittest.TestCase):
     def test_installer_and_menu_expose_opt_in_module(self):
         installer = (PROJECT_ROOT / "install.sh").read_text(encoding="utf-8")
         menu = (PROJECT_ROOT / "menu.sh").read_text(encoding="utf-8")
+        theme = (PROJECT_ROOT / "mx_theme.sh").read_text(encoding="utf-8")
+        manager_source = (PROJECT_ROOT / "mx_xray_manager.py").read_text(encoding="utf-8")
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("mx_xray_manager.py", installer)
+        self.assertIn("mx_theme.sh", installer)
+        self.assertIn("MX_THEME_FILE", menu)
+        self.assertIn('14 "Xray VMess/VLESS"', theme)
+        self.assertIn('17 "Block Torrent"', theme)
+        self.assertIn("_assert_xray_apply_session_safe", manager_source)
+        self.assertIn("use direct SSH", manager_source)
         self.assertIn("[23]", menu)
         self.assertIn("23) xray_manager_menu", menu)
         self.assertIn("--render-haproxy-vless-ws-route", menu)
@@ -528,6 +536,40 @@ class XrayManagerTests(unittest.TestCase):
         self.assertIn("client-to-edge hop", readme)
         self.assertIn("remains unverified", readme)
         self.assertIn("deprecation warnings", readme)
+
+    def test_ssh_session_routed_from_this_server_is_detected(self):
+        self.assertTrue(
+            manager._ssh_connection_uses_this_server(
+                "203.0.113.10 45678 203.0.113.10 22",
+                server_addresses={"203.0.113.10"},
+            )
+        )
+        self.assertTrue(
+            manager._ssh_connection_uses_this_server(
+                "127.0.0.1 45678 127.0.0.1 22",
+                server_addresses=set(),
+            )
+        )
+        self.assertFalse(
+            manager._ssh_connection_uses_this_server(
+                "198.51.100.20 45678 203.0.113.10 22",
+                server_addresses={"203.0.113.10"},
+            )
+        )
+
+    def test_xray_restart_guard_blocks_self_tunneled_ssh_only_when_restarting(self):
+        connection = "203.0.113.10 45678 203.0.113.10 22"
+        with self.assertRaisesRegex(manager.XrayManagerError, "reconnect directly"):
+            manager._assert_xray_apply_session_safe(
+                True,
+                ssh_connection=connection,
+                server_addresses={"203.0.113.10"},
+            )
+        manager._assert_xray_apply_session_safe(
+            False,
+            ssh_connection=connection,
+            server_addresses={"203.0.113.10"},
+        )
 
     def test_partial_installer_failure_attempts_removal_and_cleans_state_dir(self):
         with tempfile.TemporaryDirectory() as directory:
