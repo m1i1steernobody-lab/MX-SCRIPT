@@ -26,6 +26,7 @@ TARGET_OVPN_GATEWAY="$TARGET_LIB_DIR/mx_openvpn_gateway.py"
 TARGET_OVPN_PORTAL="$TARGET_LIB_DIR/mx_openvpn_portal.py"
 TARGET_OVPN_RUNTIME="$TARGET_LIB_DIR/mx_openvpn_runtime.py"
 TARGET_SSH_AUTH_SESSION="$TARGET_LIB_DIR/mx_ssh_auth_session.py"
+TARGET_XRAY_MANAGER="$TARGET_LIB_DIR/mx_xray_manager.py"
 DATA_DIR="/etc/mxscript"
 INSTALL_FLAG="$DATA_DIR/.install"
 SSHD_CONFIG="/etc/ssh/sshd_config"
@@ -40,6 +41,7 @@ OVPN_GATEWAY_URL="${OVPN_GATEWAY_URL:-$REPO_RAW_BASE/mx_openvpn_gateway.py}"
 OVPN_PORTAL_URL="${OVPN_PORTAL_URL:-$REPO_RAW_BASE/mx_openvpn_portal.py}"
 OVPN_RUNTIME_URL="${OVPN_RUNTIME_URL:-$REPO_RAW_BASE/mx_openvpn_runtime.py}"
 SSH_AUTH_SESSION_URL="${SSH_AUTH_SESSION_URL:-$REPO_RAW_BASE/mx_ssh_auth_session.py}"
+XRAY_MANAGER_URL="${XRAY_MANAGER_URL:-$REPO_RAW_BASE/mx_xray_manager.py}"
 
 WORK_DIR="$(mktemp -d /tmp/mx-installer.XXXXXX)"
 LOG_FILE="$WORK_DIR/install.log"
@@ -50,6 +52,7 @@ PAYLOAD_OVPN_GATEWAY="$WORK_DIR/mx_openvpn_gateway.py"
 PAYLOAD_OVPN_PORTAL="$WORK_DIR/mx_openvpn_portal.py"
 PAYLOAD_OVPN_RUNTIME="$WORK_DIR/mx_openvpn_runtime.py"
 PAYLOAD_SSH_AUTH_SESSION="$WORK_DIR/mx_ssh_auth_session.py"
+PAYLOAD_XRAY_MANAGER="$WORK_DIR/mx_xray_manager.py"
 OLD_MENU="$WORK_DIR/menu.previous"
 OLD_LIB_DIR="$WORK_DIR/lib.previous"
 OLD_SSHD_CONFIG="$WORK_DIR/sshd_config.previous"
@@ -278,13 +281,14 @@ mx_openvpn_gateway.py|$PAYLOAD_OVPN_GATEWAY|$OVPN_GATEWAY_URL
 mx_openvpn_portal.py|$PAYLOAD_OVPN_PORTAL|$OVPN_PORTAL_URL
 mx_openvpn_runtime.py|$PAYLOAD_OVPN_RUNTIME|$OVPN_RUNTIME_URL
 mx_ssh_auth_session.py|$PAYLOAD_SSH_AUTH_SESSION|$SSH_AUTH_SESSION_URL
+mx_xray_manager.py|$PAYLOAD_XRAY_MANAGER|$XRAY_MANAGER_URL
 EOF
     bash -n "$PAYLOAD_OVPN_MODULE"
     if command -v python3 >/dev/null 2>&1 &&
        python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 7))'; then
         PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
             "$PAYLOAD_OVPN_GATEWAY" "$PAYLOAD_OVPN_PORTAL" "$PAYLOAD_OVPN_RUNTIME" \
-            "$PAYLOAD_SSH_AUTH_SESSION"
+            "$PAYLOAD_SSH_AUTH_SESSION" "$PAYLOAD_XRAY_MANAGER"
     fi
     if [[ -s "$PAYLOAD_BRIDGE" ]] && command -v python3 >/dev/null 2>&1; then
         python3 -c 'import sys; p = sys.argv[1]; compile(open(p, "rb").read(), p, "exec")' "$PAYLOAD_BRIDGE"
@@ -318,6 +322,7 @@ install_core() {
     install -m 755 "$PAYLOAD_OVPN_PORTAL" "$TARGET_OVPN_PORTAL"
     install -m 755 "$PAYLOAD_SSH_AUTH_SESSION" "$TARGET_SSH_AUTH_SESSION"
     install -m 755 "$PAYLOAD_OVPN_RUNTIME" "$TARGET_OVPN_RUNTIME"
+    install -m 755 "$PAYLOAD_XRAY_MANAGER" "$TARGET_XRAY_MANAGER"
 }
 
 configure_ssh() {

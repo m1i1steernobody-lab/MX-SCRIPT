@@ -6555,6 +6555,31 @@ EOF
 }
 
 write_haproxy_edge_config() {
+    local xray_haproxy_route=""
+    local xray_haproxy_backend_route=""
+    local xray_manager=""
+    if [[ -f "$DB_DIR/xray/state.json" ]]; then
+        if [[ "$EDGE_PUBLIC_HTTP_PORT" != "80" ]]; then
+            echo "[ERROR] Xray VLESS-WS uses port 80; refusing to regenerate HAProxy on a different HTTP edge port." >&2
+            return 1
+        fi
+        xray_manager="$MX_LIB_DIR/mx_xray_manager.py"
+        [[ -r "$xray_manager" ]] || xray_manager="$MX_MENU_SOURCE_DIR/mx_xray_manager.py"
+        if [[ ! -r "$xray_manager" ]]; then
+            echo "[ERROR] Xray state exists but its manager is unavailable; HAProxy was not regenerated." >&2
+            return 1
+        fi
+        xray_haproxy_route=$(python3 "$xray_manager" --render-haproxy-vless-ws-route) || return 1
+        xray_haproxy_backend_route=$(python3 "$xray_manager" --render-haproxy-vless-ws-backend-route) || return 1
+        if [[ -z "$xray_haproxy_route" ]]; then
+            echo "[ERROR] Could not render the managed Xray HAProxy route." >&2
+            return 1
+        fi
+        if [[ -z "$xray_haproxy_backend_route" ]]; then
+            echo "[ERROR] Could not render the managed Xray HAProxy backend route." >&2
+            return 1
+        fi
+    fi
     mkdir -p "$(dirname "$HAPROXY_CONFIG")"
     cat > "$HAPROXY_CONFIG" <<EOF
 global
@@ -6588,10 +6613,9 @@ defaults
 
 # ====================================================================
 # TIER 1: PORT ${EDGE_PUBLIC_HTTP_PORT} (Cleartext WS Payloads & Raw SSH)
-# DarkTunnel / HTTP Custom / NPV send "GET wss://[cf] HTTP/1.1 ... Upgrade: websocket"
-# — nginx rejects wss:// absolute-URI with 400, so we route ALL HTTP on this port
-# to the dedicated WS-to-SSH bridge which replies 101 + bridges to SSH.
-# Raw SSH (SSH-2.0-...) goes direct to sshd.
+# Other HTTP/WS payloads keep the default route to the WS-to-SSH bridge. If
+# Xray is installed, only its generated VLESS-WS request path is sent to Nginx.
+# Raw SSH (SSH-2.0-...) still goes directly to sshd.
 # ====================================================================
 frontend port_80_edge
     bind *:${EDGE_PUBLIC_HTTP_PORT}
@@ -6601,6 +6625,7 @@ frontend port_80_edge
     # to identify the protocol. 2s was adding 1.5s of unnecessary latency to
     # every new connection.
     tcp-request inspect-delay 500ms
+${xray_haproxy_route}
 
     acl is_ssh payload(0,7) -m bin 5353482d322e30
 
@@ -6608,6 +6633,7 @@ frontend port_80_edge
     tcp-request content accept if HTTP
 
     use_backend direct_ssh if is_ssh
+${xray_haproxy_backend_route}
     default_backend ws_ssh_bridge
 
 # ====================================================================
@@ -8510,6 +8536,23 @@ show_banner() {
     printf "╝%s\n" "$C_RESET"
 }
 
+xray_manager_menu() {
+    local manager="$MX_LIB_DIR/mx_xray_manager.py"
+    [[ -r "$manager" ]] || manager="/usr/local/lib/mx-script/mx_xray_manager.py"
+    if [[ ! -r "$manager" && -n "$MX_MENU_SOURCE_DIR" ]]; then
+        manager="$MX_MENU_SOURCE_DIR/mx_xray_manager.py"
+    fi
+    if [[ ! -r "$manager" ]]; then
+        mx_message ERROR "Xray manager module is missing. Re-run the MX-SCRIPT installer/update."
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        mx_message ERROR "Python 3 is required for the optional Xray manager."
+        return 1
+    fi
+    python3 "$manager"
+}
+
 protocol_menu() {
     while true; do
         show_banner
@@ -9798,6 +9841,7 @@ main_menu() {
         mx_box_divider
         mx_menu2 "[13]" "Protocol Manager" "[15]" "Block Torrent"
         mx_menu2 "[14]" "Port Management"  "[16]" "Traffic Monitor"
+        mx_menu1 "[23]" "Optional Xray VMess/VLESS Manager"
         mx_box_bot
 
         # ── SECTION 5: SYSTEM & MAINTENANCE ───────────────────────────
@@ -9841,6 +9885,7 @@ main_menu() {
             14) edge_public_port_menu ;;
             15) torrent_block_menu ;;
             16) traffic_monitor_menu ;;
+            23) xray_manager_menu ;;
 
             17) mx_run_action domain_cert_menu ;;
             18) ssh_banner_menu ;;

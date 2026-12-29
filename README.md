@@ -4,7 +4,7 @@ A Bash-based VPS management panel branded for **Misteerx**. The terminal palette
 
 ## Install command
 
-After the public repository is created, install from its `master` branch with:
+Install from the public `master` branch with:
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/m1i1steernobody-lab/MX-SCRIPT/master/install.sh)
@@ -20,7 +20,18 @@ The logo asset is `assets/misteerx-logo.png` and is used by the OpenVPN portal.
 
 - SSH account creation, editing, expiry, locks, trials, traffic quotas, and usage tracking
 - OpenVPN suite, WebSocket-to-SSH bridge, DNSTT, BadVPN/UDPGW, ZiVPN, certificates, and proxy management
+- Optional Xray manager for VMess-WS-TLS, VLESS-WS, VLESS-WS-TLS, and VLESS-HTTPUpgrade
 - User data backup and restore, service management, monitoring, and cleanup
 - Responsive terminal dashboard and web portal with a violet/silver theme
+
+## Optional Xray manager
+
+Open main-menu option **23** to manage the optional Xray feature. The manager can install managed inbounds, add and remove clients, list policies, and update a client's expiry and concurrent-connection cap. It generates fresh UUIDs and random paths for new clients; runtime client profiles are kept on the server and are not part of this repository.
+
+The four Xray listeners bind only to `127.0.0.1` on separate local ports. Nginx routes each generated path exactly to its corresponding listener. VMess-WS-TLS, VLESS-WS-TLS, and VLESS-HTTPUpgrade use TLS over HTTPS on port 443; VLESS-WS without TLS uses port 80, and HAProxy sends only its exact generated request path to Nginx. VLESS links use the standard `encryption=none` parameter; the VLESS-WS profile with `security=none` is an unencrypted client-to-edge hop. Other HTTP/WebSocket traffic continues to the existing WS-to-SSH bridge, and raw SSH continues directly to sshd. Cloudflare's generic WebSocket support does not verify this exact Xray route or zone configuration; compatibility remains unverified.
+
+Client expiry is enforced from stored timestamps by a systemd cleanup timer that runs every minute. The maximum-connections policy is enforced by Nginx across the client's managed paths with one shared per-client connection key. A value of `0` means no expiry or no connection cap. Existing client UUIDs and paths are preserved during migration; if legacy clients share a path, the manager refuses to apply a per-client cap until that ambiguity is resolved.
+
+Xray-core 26.12.22 accepted the generated configuration in a real `xray run -test` check. That release emitted deprecation warnings for VMess, WebSocket, and HTTPUpgrade, so revalidate these transports when updating Xray-core.
 
 Third-party components retain their own licenses and notices.
