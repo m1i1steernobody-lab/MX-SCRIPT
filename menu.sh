@@ -42,6 +42,7 @@ MX_SSL_CERT_FILE="$SSL_CERT_DIR/mxscript.pem"
 SSL_CERT_CHAIN_FILE="$SSL_CERT_DIR/mxscript.crt"
 SSL_CERT_KEY_FILE="$SSL_CERT_DIR/mxscript.key"
 EDGE_CERT_INFO_FILE="$DB_DIR/edge_cert.conf"
+EDGE_CERT_INFO_FALLBACK_FILE="/etc/tdztunnel/edge_cert.conf"
 NGINX_PORTS_FILE="$DB_DIR/nginx_ports.conf"
 EDGE_PORT_SETTINGS_FILE="$DB_DIR/edge_ports.conf"
 DEFAULT_EDGE_PUBLIC_HTTP_PORT="2080"
@@ -8396,6 +8397,24 @@ refresh_banner_cache() {
 
 # ── Refresh dashboard info cache (location/ISP/IP/domain/perf) ──────────────
 # Uses ip-api.com (free, no key, 45 req/min) with a 5-minute cache.
+read_edge_domain_from_file() (
+    local config_file="$1"
+    EDGE_DOMAIN=""
+    if [[ -f "$config_file" ]]; then
+        source "$config_file" >/dev/null 2>&1
+    fi
+    printf '%s\n' "${EDGE_DOMAIN:-}"
+)
+
+dashboard_domain_display_value() {
+    local domain
+    domain=$(read_edge_domain_from_file "$EDGE_CERT_INFO_FILE")
+    if [[ -z "$domain" && "$EDGE_CERT_INFO_FALLBACK_FILE" != "$EDGE_CERT_INFO_FILE" ]]; then
+        domain=$(read_edge_domain_from_file "$EDGE_CERT_INFO_FALLBACK_FILE")
+    fi
+    printf '%s\n' "${domain:-None}"
+}
+
 refresh_dashboard_cache() {
     local now
     now=$(date +%s)
@@ -8434,13 +8453,8 @@ refresh_dashboard_cache() {
     fi
     DASH_CACHE_ONLINE_USERS=$(count_managed_online_sessions)
 
-    # Custom domain (from edge_cert.conf, set by Domain & SSL menu)
-    local domain=""
-    if [[ -f "$EDGE_CERT_INFO_FILE" ]]; then
-        domain=$(grep -E '^EDGE_DOMAIN=' "$EDGE_CERT_INFO_FILE" 2>/dev/null | head -1 | sed -E 's/^EDGE_DOMAIN=//; s/^"//; s/"$//')
-    fi
-    [[ -z "$domain" ]] && domain="None"
-    DASH_CACHE_DOMAIN="$domain"
+    # Custom domain (prefer MX-SCRIPT config, then the legacy TDZ location).
+    DASH_CACHE_DOMAIN=$(dashboard_domain_display_value)
 
     # Location / ISP / Public IP — fetch from ip-api.com (line mode, 4 fields)
     # Fallback to ifconfig.me for IP only if ip-api fails
