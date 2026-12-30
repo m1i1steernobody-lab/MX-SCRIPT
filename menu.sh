@@ -9840,7 +9840,7 @@ main_menu() {
         mx_box_divider
         mx_menu2 "[13]" "Protocol Manager" "[15]" "Block Torrent"
         mx_menu2 "[14]" "Port Management"  "[16]" "Traffic Monitor"
-        mx_menu1 "[23]" "Optional Xray VMess/VLESS Manager"
+        mx_menu1 "[23]" "Optional Xray VMess/VLESS/Trojan Manager"
         mx_box_bot
 
         # ── SECTION 5: SYSTEM & MAINTENANCE ───────────────────────────

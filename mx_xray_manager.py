@@ -61,6 +61,7 @@ BACKEND_VMESS_PORT = int(os.environ.get("MX_XRAY_VMESS_PORT", "39123"))
 BACKEND_VLESS_PORT = int(os.environ.get("MX_XRAY_VLESS_PORT", "39124"))
 BACKEND_HTTPUPGRADE_PORT = int(os.environ.get("MX_XRAY_HTTPUPGRADE_PORT", "39125"))
 BACKEND_VLESS_WS_TLS_PORT = int(os.environ.get("MX_XRAY_VLESS_WS_TLS_PORT", "39126"))
+BACKEND_TROJAN_PORT = int(os.environ.get("MX_XRAY_TROJAN_PORT", "39127"))
 NGINX_INCLUDE_MARKER = "# MX-SCRIPT Xray WS routes"
 NGINX_INCLUDE_PATH = str(NGINX_SNIPPET)
 NGINX_LIMITS_MARKER = "# MX-SCRIPT Xray per-client connection limits"
@@ -69,12 +70,16 @@ HAPROXY_ROUTE_MARKER = "# MX-SCRIPT Xray VLESS-WS port-80 route"
 HAPROXY_BACKEND_ROUTE_MARKER = "# MX-SCRIPT Xray VLESS-WS backend route"
 EXPIRY_SERVICE_FILE = Path("/etc/systemd/system/mxscript-xray-expiry.service")
 EXPIRY_TIMER_FILE = Path("/etc/systemd/system/mxscript-xray-expiry.timer")
-CLIENT_PROTOCOLS = ("vmess", "vless", "vless_ws_tls", "httpupgrade")
+CLIENT_PROTOCOLS = ("vmess", "vless", "vless_ws_tls", "httpupgrade", "trojan")
+LEGACY_CLIENT_PROTOCOLS = ("vmess", "vless", "vless_ws_tls", "httpupgrade")
+# Transports that must only be reachable through the TLS (HTTPS/443) edge.
+TLS_ONLY_PROTOCOLS = ("vless_ws_tls", "trojan")
 CLIENT_PATH_STATE_KEYS = {
     "vmess": "vmess_path",
     "vless": "vless_path",
     "vless_ws_tls": "vless_ws_tls_path",
     "httpupgrade": "httpupgrade_path",
+    "trojan": "trojan_path",
 }
 MAX_CLIENT_EXPIRY_DAYS = 36500
 MAX_CLIENT_CONNECTIONS = 10000
@@ -86,6 +91,20 @@ DOMAIN_RE = re.compile(
 )
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 WS_PATH_RE = re.compile(r"^/mxws-[A-Za-z0-9_-]{16,64}$")
+# Trojan-WS paths read like the common "/trojan" style: a short word prefix,
+# optionally followed by a generated per-client suffix ("/trojan-Ab12...").
+TROJAN_PATH_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_]{1,23}(?:-[A-Za-z0-9_-]{12,64})?$")
+DEFAULT_TROJAN_BASE_PATH = "/trojan"
+
+
+def _configured_trojan_base_path():
+    candidate = os.environ.get("MX_XRAY_TROJAN_PATH", DEFAULT_TROJAN_BASE_PATH).strip()
+    if re.fullmatch(r"/[A-Za-z][A-Za-z0-9_]{1,23}", candidate or ""):
+        return candidate
+    return DEFAULT_TROJAN_BASE_PATH
+
+
+TROJAN_BASE_PATH = _configured_trojan_base_path()
 
 
 class XrayManagerError(RuntimeError):
@@ -107,9 +126,25 @@ def validate_username(username):
 
 
 def validate_ws_path(path):
-    if not WS_PATH_RE.fullmatch(path or ""):
+    if not (WS_PATH_RE.fullmatch(path or "") or TROJAN_PATH_RE.fullmatch(path or "")):
         raise XrayManagerError("The managed WebSocket path is invalid.")
     return path
+
+
+def validate_trojan_path(path):
+    if not TROJAN_PATH_RE.fullmatch(path or ""):
+        raise XrayManagerError("The managed Trojan WebSocket path is invalid.")
+    return path
+
+
+def state_protocols(state):
+    """Protocols this install serves: legacy installs have no Trojan keys until upgraded."""
+    return tuple(
+        protocol
+        for protocol in CLIENT_PROTOCOLS
+        if protocol in LEGACY_CLIENT_PROTOCOLS
+        or (state.get(CLIENT_PATH_STATE_KEYS[protocol]) and state.get(protocol + "_port"))
+    )
 
 
 def _normalize_ws_paths(paths):
@@ -296,6 +331,11 @@ def new_ws_path():
     return "/mxws-" + secrets_token(24)
 
 
+def new_trojan_client_path(base_path=None):
+    base = validate_trojan_path(base_path or TROJAN_BASE_PATH).split("-", 1)[0]
+    return validate_trojan_path("{}-{}".format(base, secrets_token(12)))
+
+
 def new_unique_ws_paths(count=3):
     paths = []
     while len(paths) < count:
@@ -313,6 +353,7 @@ def secrets_token(length):
 
 
 def _client_entries(clients, protocol):
+    id_field = "password" if protocol == "trojan" else "id"
     entries = []
     for username in sorted(clients):
         ids = clients[username]
@@ -327,7 +368,7 @@ def _client_entries(clients, protocol):
             raise XrayManagerError("The saved client registry contains a malformed ID.")
         entries.append(
             {
-                "id": str(parsed),
+                id_field: str(parsed),
                 "level": 0,
                 "email": "mxscript-{}@local".format(username),
             }
@@ -346,16 +387,23 @@ def build_server_config(
     vless_port=39124,
     httpupgrade_port=39125,
     vless_ws_tls_port=39126,
+    trojan_path=None,
+    trojan_port=39127,
 ):
     domain = validate_domain(domain)
     validate_ws_path(vmess_path)
     validate_ws_path(vless_path)
     validate_ws_path(httpupgrade_path)
     validate_ws_path(vless_ws_tls_path)
-    if len({vmess_path, vless_path, httpupgrade_path, vless_ws_tls_path}) != 4:
+    paths = [vmess_path, vless_path, httpupgrade_path, vless_ws_tls_path]
+    ports = [vmess_port, vless_port, httpupgrade_port, vless_ws_tls_port]
+    if trojan_path is not None:
+        validate_trojan_path(trojan_path)
+        paths.append(trojan_path)
+        ports.append(trojan_port)
+    if len(set(paths)) != len(paths):
         raise XrayManagerError("Each Xray transport must use a separate WebSocket/HTTP path.")
-    ports = (vmess_port, vless_port, httpupgrade_port, vless_ws_tls_port)
-    if len(set(ports)) != 4 or not all(1 <= port <= 65535 for port in ports):
+    if len(set(ports)) != len(ports) or not all(1 <= port <= 65535 for port in ports):
         raise XrayManagerError("The local Xray listener ports are invalid.")
     if not isinstance(clients, dict):
         raise XrayManagerError("The saved client registry is invalid.")
@@ -367,9 +415,7 @@ def build_server_config(
             raise XrayManagerError("The saved client registry is invalid.")
         normalized[safe_name] = ids
 
-    return {
-        "log": {"loglevel": "warning"},
-        "inbounds": [
+    inbounds = [
             {
                 "tag": "mxscript-vmess-ws",
                 "listen": "127.0.0.1",
@@ -427,7 +473,26 @@ def build_server_config(
                     "httpupgradeSettings": {"path": httpupgrade_path, "host": domain},
                 },
             },
-        ],
+    ]
+    if trojan_path is not None:
+        # Trojan over WebSocket; TLS is terminated by the shared HAProxy/Nginx 443 edge.
+        inbounds.append(
+            {
+                "tag": "mxscript-trojan-ws-tls-edge",
+                "listen": "127.0.0.1",
+                "port": trojan_port,
+                "protocol": "trojan",
+                "settings": {"clients": _client_entries(normalized, "trojan")},
+                "streamSettings": {
+                    "network": "ws",
+                    "security": "none",
+                    "wsSettings": {"path": trojan_path, "host": domain},
+                },
+            }
+        )
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": inbounds,
         "outbounds": [{"protocol": "freedom", "tag": "direct"}],
         # MXT_HOT_APPLY: loopback-only API so clients are added/removed live
         "api": {"tag": "mxscript-api", "listen": XRAY_API_ADDR, "services": ["HandlerService"]},
@@ -529,6 +594,21 @@ def build_vless_httpupgrade_link(domain, client_id, username, path, port=443):
     )
 
 
+def build_trojan_link(domain, password, username, path, port=443):
+    """Build a Trojan-WS-TLS share link in the field order MX-SCRIPT users expect."""
+    from urllib.parse import quote
+
+    domain = validate_domain(domain)
+    validate_username(username)
+    validate_ws_path(path)
+    query = "path={}&security=tls&host={}&type=ws&sni={}&allowInsecure=1&vcn={}".format(
+        quote(path, safe="/"), domain, domain, domain
+    )
+    return "trojan://{}@{}:{}?{}#{}".format(
+        uuid.UUID(password), domain, port, query, quote(username, safe="")
+    )
+
+
 def render_nginx_snippet(
     vmess_path,
     vless_path,
@@ -538,21 +618,26 @@ def render_nginx_snippet(
     vless_port=39124,
     httpupgrade_port=39125,
     vless_ws_tls_port=39126,
+    trojan_path=None,
+    trojan_port=39127,
 ):
     validate_ws_path(vmess_path)
     validate_ws_path(vless_path)
     validate_ws_path(httpupgrade_path)
     validate_ws_path(vless_ws_tls_path)
-    if len({vmess_path, vless_path, httpupgrade_path, vless_ws_tls_path}) != 4:
-        raise XrayManagerError("Each Xray transport must use a separate WebSocket/HTTP path.")
-    blocks = []
-    for path, port in (
+    routes = [
         (vmess_path, vmess_port),
         (vless_path, vless_port),
         (httpupgrade_path, httpupgrade_port),
         (vless_ws_tls_path, vless_ws_tls_port),
-    ):
-        tls_only = path == vless_ws_tls_path
+    ]
+    if trojan_path is not None:
+        routes.append((validate_trojan_path(trojan_path), trojan_port))
+    if len({path for path, _ in routes}) != len(routes):
+        raise XrayManagerError("Each Xray transport must use a separate WebSocket/HTTP path.")
+    blocks = []
+    for path, port in routes:
+        tls_only = path in (vless_ws_tls_path, trojan_path)
         tls_guard = "    if ($scheme != https) { return 404; }\n" if tls_only else ""
         blocks.append(
             "location = {path} {{\n"
@@ -586,6 +671,8 @@ def _client_route_specs(state, clients):
         for protocol in CLIENT_PROTOCOLS:
             if not record.get(protocol):
                 continue
+            if protocol not in state_protocols(state):
+                raise XrayManagerError("A saved client uses a transport this install does not serve.")
             state_key = CLIENT_PATH_STATE_KEYS[protocol]
             external_path = validate_ws_path(paths.get(protocol, state[state_key]))
             internal_path = validate_ws_path(state[state_key])
@@ -623,24 +710,35 @@ def _client_route_specs(state, clients):
     return [specs[path] for path in sorted(specs)]
 
 
+def _state_nginx_snippet(state):
+    return render_nginx_snippet(
+        state["vmess_path"],
+        state["vless_path"],
+        state["httpupgrade_path"],
+        state["vless_ws_tls_path"],
+        state["vmess_port"],
+        state["vless_port"],
+        state["httpupgrade_port"],
+        state["vless_ws_tls_port"],
+        **_trojan_kwargs(state)
+    )
+
+
+def _trojan_kwargs(state):
+    if "trojan" not in state_protocols(state):
+        return {}
+    return {"trojan_path": state["trojan_path"], "trojan_port": int(state["trojan_port"])}
+
+
 def render_client_nginx_snippet(state, clients):
     """Render exact per-client paths, rewritten to the fixed loopback Xray paths."""
     if not clients:
-        return render_nginx_snippet(
-            state["vmess_path"],
-            state["vless_path"],
-            state["httpupgrade_path"],
-            state["vless_ws_tls_path"],
-            state["vmess_port"],
-            state["vless_port"],
-            state["httpupgrade_port"],
-            state["vless_ws_tls_port"],
-        )
+        return _state_nginx_snippet(state)
     blocks = []
     for spec in _client_route_specs(state, clients):
         tls_guard = (
             "    if ($scheme != https) { return 404; }\n"
-            if spec["protocol"] == "vless_ws_tls"
+            if spec["protocol"] in TLS_ONLY_PROTOCOLS
             else ""
         )
         limit_line = (
@@ -944,6 +1042,7 @@ def _expected_config(state, clients):
         state["vless_port"],
         state["httpupgrade_port"],
         state["vless_ws_tls_port"],
+        **_trojan_kwargs(state)
     )
 
 
@@ -1001,9 +1100,10 @@ def _normalize_clients(state, clients, now=None):
         raise XrayManagerError("The managed Xray client registry is invalid.")
     now = int(time.time() if now is None else now)
     normalized = {}
+    served = state_protocols(state)
     base_paths = {
-        protocol: validate_ws_path(state[state_key])
-        for protocol, state_key in CLIENT_PATH_STATE_KEYS.items()
+        protocol: validate_ws_path(state[CLIENT_PATH_STATE_KEYS[protocol]])
+        for protocol in served
     }
     for username, old_record in clients.items():
         username = validate_username(username)
@@ -1012,13 +1112,23 @@ def _normalize_clients(state, clients, now=None):
         record = dict(old_record)
         paths = record.get("paths")
         if paths is None:
-            paths = dict(base_paths)
+            paths = {}
         if not isinstance(paths, dict):
             raise XrayManagerError("A saved client's WebSocket paths are invalid.")
         normalized_paths = {}
         for protocol in CLIENT_PROTOCOLS:
+            if protocol not in served:
+                if record.get(protocol):
+                    raise XrayManagerError(
+                        "A saved client uses a transport this install does not serve."
+                    )
+                continue
+            # A transport keeps a path when the client has an ID for it (or already
+            # saved one); Trojan-only clients carry no VMess/VLESS paths.
+            if not record.get(protocol) and protocol not in paths:
+                continue
             normalized_paths[protocol] = validate_ws_path(paths.get(protocol, base_paths[protocol]))
-        if len(set(normalized_paths.values())) != len(CLIENT_PROTOCOLS):
+        if len(set(normalized_paths.values())) != len(normalized_paths):
             raise XrayManagerError("One client cannot reuse a WebSocket path across transports.")
         record["paths"] = normalized_paths
         record["limit_key"] = record.get("limit_key") or secrets_token(18)
@@ -1043,16 +1153,23 @@ def _normalize_clients(state, clients, now=None):
     return normalized
 
 
-def _new_client_paths(state, clients):
-    used = {validate_ws_path(state[key]) for key in CLIENT_PATH_STATE_KEYS.values()}
+def _new_client_paths(state, clients, protocols=None):
+    protocols = tuple(protocols or state_protocols(state))
+    used = {
+        validate_ws_path(state[CLIENT_PATH_STATE_KEYS[protocol]])
+        for protocol in state_protocols(state)
+    }
     for record in clients.values():
         paths = record.get("paths") if isinstance(record, dict) else None
         if isinstance(paths, dict):
             used.update(validate_ws_path(path) for path in paths.values())
     result = {}
-    for protocol in CLIENT_PROTOCOLS:
+    for protocol in protocols:
         while True:
-            candidate = new_ws_path()
+            if protocol == "trojan":
+                candidate = new_trojan_client_path(state.get("trojan_path"))
+            else:
+                candidate = new_ws_path()
             if candidate not in used:
                 used.add(candidate)
                 result[protocol] = candidate
@@ -1067,16 +1184,7 @@ def _assert_current_config_is_managed(state, clients):
             "The Xray config differs from MX-SCRIPT's managed version; no overwrite was made."
         )
     if clients and not _clients_have_policy_metadata(clients):
-        expected_snippet = render_nginx_snippet(
-            state["vmess_path"],
-            state["vless_path"],
-            state["httpupgrade_path"],
-            state["vless_ws_tls_path"],
-            state["vmess_port"],
-            state["vless_port"],
-            state["httpupgrade_port"],
-            state["vless_ws_tls_port"],
-        )
+        expected_snippet = _state_nginx_snippet(state)
     else:
         expected_snippet = render_client_nginx_snippet(state, clients)
     try:
@@ -1226,19 +1334,55 @@ def _api_is_live():
         return False
 
 
+def _added_inbound_tags(old_config, new_config):
+    old_tags = {i.get("tag") for i in old_config.get("inbounds", [])}
+    return [i.get("tag") for i in new_config.get("inbounds", []) if i.get("tag") not in old_tags]
+
+
 def _hot_apply_possible(old_config, new_config):
-    """Only user lists change, and the running Xray already exposes the API."""
+    """Only user lists change (or new inbounds are appended), and the API is live."""
     if not isinstance(old_config, dict) or "api" not in old_config:
         return False
-    if _without_users(old_config) != _without_users(new_config):
+    if not isinstance(new_config, dict) or "api" not in new_config:
+        return False
+    old_shape = _without_users(old_config)
+    new_shape = _without_users(new_config)
+    added = set(_added_inbound_tags(old_config, new_config))
+    old_count = len(old_shape.get("inbounds", []))
+    new_inbounds = new_shape.get("inbounds", [])
+    # Existing inbounds must be untouched and in place; new ones may only be appended.
+    if any(i.get("tag") in added for i in new_inbounds[:old_count]):
+        return False
+    new_shape["inbounds"] = new_inbounds[:old_count]
+    if old_shape != new_shape:
         return False
     return _api_is_live()
+
+
+def _hot_add_inbound(inbound):
+    fd, tmp = tempfile.mkstemp(prefix=".mxscript-xray-adi-", suffix=".json", dir=str(XRAY_CONFIG.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"inbounds": [inbound]}, handle)
+        r = subprocess.run([XRAY_BINARY, "api", "adi", "-s", XRAY_API_ADDR, tmp],
+                           capture_output=True, text=True, timeout=30)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if r.returncode != 0:
+        raise XrayManagerError("Xray live inbound add failed on {}: {}".format(
+            inbound.get("tag"), (r.stderr or r.stdout).strip()[-300:]))
 
 
 def _hot_apply_users(old_config, new_config):
     old_in = {i["tag"]: i for i in old_config.get("inbounds", [])}
     for inbound in new_config.get("inbounds", []):
         tag = inbound["tag"]
+        if tag not in old_in:
+            _hot_add_inbound(inbound)
+            continue
         settings = inbound.get("settings", {})
         key = _users_key(settings)
         new_users = {u["email"]: u for u in settings.get(key, [])}
@@ -1269,12 +1413,19 @@ def _hot_apply_users(old_config, new_config):
                 raise XrayManagerError("Xray live add failed on {}: {}".format(tag, (r.stderr or r.stdout).strip()[-300:]))
 
 
-def _apply_clients(state, clients, start_xray=True):
+def _apply_clients(state, clients, start_xray=True, previous_state=None):
     previous_clients = _read_clients()
-    _assert_current_config_is_managed(state, previous_clients)
+    previous_state = previous_state or state
+    _assert_current_config_is_managed(previous_state, previous_clients)
+    if previous_state is not state:
+        previous_clients = _normalize_clients(state, previous_clients)
     clients = _normalize_clients(state, clients)
     next_state = dict(state)
     next_state["client_policy_schema"] = POLICY_SCHEMA_VERSION
+    if previous_state is not state:
+        for protocol in state_protocols(state):
+            if protocol not in state_protocols(previous_state):
+                _ensure_free_loopback_port(int(state[protocol + "_port"]))
     next_config = _expected_config(state, clients)
     next_snippet = render_client_nginx_snippet(state, clients)
     next_limits = render_nginx_limits_file(state, clients)
@@ -1492,6 +1643,32 @@ def remove_expiry_timer():
     _run(["systemctl", "daemon-reload"], timeout=45)
 
 
+def _state_with_trojan(state):
+    """Return (state, migrated) with the Trojan-WS-TLS listener keys present."""
+    if "trojan" in state_protocols(state):
+        return state, False
+    used_paths = {state.get(key) for key in CLIENT_PATH_STATE_KEYS.values()}
+    used_ports = {state.get(p + "_port") for p in LEGACY_CLIENT_PROTOCOLS}
+    if TROJAN_BASE_PATH in used_paths:
+        raise XrayManagerError("The Trojan path collides with another managed path.")
+    if BACKEND_TROJAN_PORT in used_ports or BACKEND_TROJAN_PORT == int(XRAY_API_ADDR.rsplit(":", 1)[1]):
+        raise XrayManagerError("The Trojan backend port collides with another managed port.")
+    migrated = dict(state)
+    migrated["trojan_path"] = validate_trojan_path(TROJAN_BASE_PATH)
+    migrated["trojan_port"] = BACKEND_TROJAN_PORT
+    return migrated, True
+
+
+def enable_trojan():
+    """Add the Trojan-WS-TLS inbound and Nginx route to an existing install, live."""
+    state = _read_state()
+    next_state, migrated = _state_with_trojan(state)
+    if migrated:
+        clients = _normalize_clients(next_state, _read_clients())
+        _apply_clients(next_state, clients, start_xray=False, previous_state=state)
+    return next_state
+
+
 def upgrade_existing(start_xray=False):
     if not STATE_FILE.exists():
         return False
@@ -1579,6 +1756,7 @@ def install_feature(domain=""):
         BACKEND_VLESS_PORT,
         BACKEND_HTTPUPGRADE_PORT,
         BACKEND_VLESS_WS_TLS_PORT,
+        BACKEND_TROJAN_PORT,
     ):
         _ensure_free_loopback_port(port)
 
@@ -1596,17 +1774,10 @@ def install_feature(domain=""):
         "vless_port": BACKEND_VLESS_PORT,
         "httpupgrade_port": BACKEND_HTTPUPGRADE_PORT,
         "vless_ws_tls_port": BACKEND_VLESS_WS_TLS_PORT,
+        "trojan_path": validate_trojan_path(TROJAN_BASE_PATH),
+        "trojan_port": BACKEND_TROJAN_PORT,
     }
-    route_text = render_nginx_snippet(
-        vmess_path,
-        vless_path,
-        httpupgrade_path,
-        vless_ws_tls_path,
-        BACKEND_VMESS_PORT,
-        BACKEND_VLESS_PORT,
-        BACKEND_HTTPUPGRADE_PORT,
-        BACKEND_VLESS_WS_TLS_PORT,
-    )
+    route_text = _state_nginx_snippet(state)
     modified_nginx = inject_nginx_include(nginx_text, domain, NGINX_INCLUDE_PATH)
     modified_haproxy = inject_haproxy_vless_ws_route(haproxy_text, vless_path)
 
@@ -1628,18 +1799,7 @@ def install_feature(domain=""):
             raise XrayManagerError("The official installer finished without an Xray binary.")
         if XRAY_CONFIG.exists():
             _copy_file(XRAY_CONFIG, default_config_backup)
-        initial_config = build_server_config(
-            domain,
-            vmess_path,
-            vless_path,
-            clients,
-            httpupgrade_path,
-            vless_ws_tls_path,
-            BACKEND_VMESS_PORT,
-            BACKEND_VLESS_PORT,
-            BACKEND_HTTPUPGRADE_PORT,
-            BACKEND_VLESS_WS_TLS_PORT,
-        )
+        initial_config = _expected_config(state, clients)
         _xray_test(initial_config, None)
         _write_xray_config(initial_config)
         _atomic_write(NGINX_SNIPPET, route_text.encode("utf-8"), mode=0o644, uid=0)
@@ -1768,48 +1928,84 @@ def install_feature(domain=""):
     return state
 
 
+LINK_BUILDERS = {
+    "vmess": build_vmess_link,
+    "vless": build_vless_link,
+    "httpupgrade": build_vless_httpupgrade_link,
+    "vless_ws_tls": build_vless_ws_tls_link,
+    "trojan": build_trojan_link,
+}
+
+
 def _client_links(state, username, record):
-    paths = record.get("paths") or {
-        protocol: state[state_key]
-        for protocol, state_key in CLIENT_PATH_STATE_KEYS.items()
-    }
-    return {
-        "vmess": build_vmess_link(
-            state["domain"], record["vmess"], username, paths["vmess"]
-        ),
-        "vless": build_vless_link(
-            state["domain"], record["vless"], username, paths["vless"]
-        ),
-        "httpupgrade": build_vless_httpupgrade_link(
-            state["domain"], record["httpupgrade"], username, paths["httpupgrade"]
-        ),
-        "vless_ws_tls": build_vless_ws_tls_link(
-            state["domain"], record["vless_ws_tls"], username, paths["vless_ws_tls"]
-        ),
-    }
+    saved = record.get("paths") if isinstance(record.get("paths"), dict) else {}
+    links = {}
+    for protocol in CLIENT_PROTOCOLS:
+        if not record.get(protocol):
+            continue
+        path = saved.get(protocol) or state[CLIENT_PATH_STATE_KEYS[protocol]]
+        links[protocol] = LINK_BUILDERS[protocol](
+            state["domain"], record[protocol], username, path
+        )
+    return links
 
 
-def add_client(username, expiry_days=0, max_connections=0):
+def add_client(username, expiry_days=0, max_connections=0, protocols=None):
+    """Create a client. protocols=None keeps the classic VMess/VLESS bundle;
+    ("trojan",) creates a Trojan-WS-TLS-only client."""
     username = validate_username(username)
     expiry_days, max_connections = _client_policy_values(expiry_days, max_connections)
-    state = _read_state()
+    protocols = tuple(protocols or LEGACY_CLIENT_PROTOCOLS)
+    if not protocols or any(p not in CLIENT_PROTOCOLS for p in protocols):
+        raise XrayManagerError("Unknown Xray transport requested.")
+    previous_state = _read_state()
+    state = previous_state
+    if "trojan" in protocols:
+        state, _ = _state_with_trojan(previous_state)
     clients = _normalize_clients(state, _read_clients())
     if username in clients:
         raise XrayManagerError("That client name already exists.")
     now = int(time.time())
-    clients[username] = {
-        "vmess": str(uuid.uuid4()),
-        "vless": str(uuid.uuid4()),
-        "httpupgrade": str(uuid.uuid4()),
-        "vless_ws_tls": str(uuid.uuid4()),
-        "paths": _new_client_paths(state, clients),
-        "limit_key": secrets_token(18),
-        "created_at": now,
-        "expires_at": _expiry_from_days(expiry_days, now),
-        "max_connections": max_connections,
-    }
-    _apply_clients(state, clients)
+    record = {protocol: str(uuid.uuid4()) for protocol in protocols}
+    record.update(
+        {
+            "paths": _new_client_paths(state, clients, protocols),
+            "limit_key": secrets_token(18),
+            "created_at": now,
+            "expires_at": _expiry_from_days(expiry_days, now),
+            "max_connections": max_connections,
+        }
+    )
+    clients[username] = record
+    if state is previous_state:
+        _apply_clients(state, clients)
+    else:
+        _apply_clients(state, clients, previous_state=previous_state)
     return _client_links(state, username, clients[username])
+
+
+def add_trojan_client(username, expiry_days=0, max_connections=0):
+    return add_client(username, expiry_days, max_connections, protocols=("trojan",))
+
+
+def client_links(username, protocol=None):
+    username = validate_username(username)
+    state = _read_state()
+    clients = _normalize_clients(state, _read_clients())
+    if username not in clients:
+        raise XrayManagerError("That Xray client name was not found.")
+    links = _client_links(state, username, clients[username])
+    if protocol is not None:
+        if protocol not in links:
+            raise XrayManagerError("That client has no {} profile.".format(protocol))
+        return links[protocol]
+    return links
+
+
+def trojan_clients():
+    state = _read_state()
+    clients = _normalize_clients(state, _read_clients())
+    return {name: rec for name, rec in clients.items() if rec.get("trojan")}
 
 
 def set_client_policy(username, expiry_days, max_connections):
@@ -1848,6 +2044,26 @@ def remove_client(username):
         raise XrayManagerError("That Xray client name was not found.")
     del clients[username]
     _apply_clients(state, clients)
+
+
+def remove_trojan_client(username):
+    """Remove a client's Trojan profile; a Trojan-only client is removed entirely."""
+    username = validate_username(username)
+    state = _read_state()
+    clients = _normalize_clients(state, _read_clients())
+    record = clients.get(username)
+    if not record or not record.get("trojan"):
+        raise XrayManagerError("That Trojan client name was not found.")
+    others = [p for p in CLIENT_PROTOCOLS if p != "trojan" and record.get(p)]
+    if not others:
+        del clients[username]
+    else:
+        record = dict(record)
+        record.pop("trojan", None)
+        record["paths"] = {k: v for k, v in record["paths"].items() if k != "trojan"}
+        clients[username] = record
+    _apply_clients(state, clients)
+    return not others
 
 
 def remove_feature():
@@ -2029,18 +2245,28 @@ def ui_status_rows():
                ("{}●{} {}Xray{}".format(OK, _R, SILVER, _R) if xr else "{}○{} {}Xray{}".format(BAD, _R, DIM, _R)),
                ("{}●{} {}Expiry timer{}".format(OK, _R, SILVER, _R) if tm else "{}○{} {}Expiry timer{}".format(BAD, _R, DIM, _R))))
         ui_kv("ROUTES", "VMess-WS/TLS · VLESS-WS/80 · WS/TLS · HTTPUpgrade", STEEL)
+        if "trojan" in state_protocols(state):
+            ui_kv("TROJAN", "WS/TLS · 443 · {} users".format(
+                sum(1 for r in clients.values() if r.get("trojan"))), STEEL)
+        else:
+            ui_kv("TROJAN", "enabled on first Trojan user (live, no restart)", STEEL)
     except XrayManagerError:
         ui_kv("STATUS", "State needs manual review", BAD)
 
 def ui_menu():
     if _TC: print("\033[2J\033[H", end="")
     print()
-    ui_top(); ui_header("XRAY · VMESS / VLESS MANAGER"); ui_status_rows(); ui_bot()
+    ui_top(); ui_header("XRAY · VMESS / VLESS / TROJAN MANAGER"); ui_status_rows(); ui_bot()
     ui_note("Client changes apply live: no Xray restart, active tunnels stay connected.")
     print()
     ui_top(); ui_header("CLIENTS")
     ui_item(1, "Add client + share links"); ui_item(2, "List clients & policies")
     ui_item(3, "Change expiry / max conn"); ui_item(4, "Remove client")
+    ui_bot(); print()
+    ui_top(); ui_header("TROJAN · WS/TLS · 443")
+    ui_item(7, "Create Trojan user + link"); ui_item(8, "List Trojan users")
+    ui_item(9, "Renew Trojan user (expiry / max)"); ui_item(10, "Delete Trojan user", danger=True)
+    ui_item(11, "Show Trojan link")
     ui_bot(); print()
     ui_top(); ui_header("SETUP")
     ui_item(5, "Install managed inbounds"); ui_item(6, "Remove managed inbounds", danger=True)
@@ -2058,7 +2284,8 @@ def _status_text():
         timer_status = "active" if _check_service_active("mxscript-xray-expiry.timer") else "timer inactive"
         return "Installed for {} ({}) with {} client(s); Xray {} / expiry {}".format(
             state["domain"],
-            "VMess-WS/TLS + VLESS-WS/80 + VLESS-WS/TLS + VLESS-HTTPUpgrade/TLS",
+            "VMess-WS/TLS + VLESS-WS/80 + VLESS-WS/TLS + VLESS-HTTPUpgrade/TLS"
+            + (" + Trojan-WS/TLS" if "trojan" in state_protocols(state) else ""),
             len(clients),
             xray_status,
             timer_status,
@@ -2099,6 +2326,13 @@ def main():
     if sys.argv[1:] == ["--render-haproxy-vless-ws-backend-route"]:
         sys.stdout.write(render_haproxy_vless_ws_backend_route())
         return 0
+    if sys.argv[1:2] == ["--trojan-link"] and len(sys.argv) == 3:
+        try:
+            print(client_links(sys.argv[2], "trojan"))
+            return 0
+        except (XrayManagerError, KeyError) as exc:
+            print("[ERROR] {}".format(exc), file=sys.stderr)
+            return 1
     if sys.argv[1:] == ["--cleanup-expired"]:
         try:
             removed = cleanup_expired_clients()
@@ -2119,7 +2353,8 @@ def main():
             return 0
         try:
             choice = choice.lstrip("0") or "0"
-            choice = {"1": "2", "2": "3", "3": "4", "4": "5", "5": "1"}.get(choice, choice)
+            choice = {"1": "2", "2": "3", "3": "4", "4": "5", "5": "1",
+                      "7": "t1", "8": "t2", "9": "t3", "10": "t4", "11": "t5"}.get(choice, choice)
             if choice == "0":
                 return 0
             if choice == "1":
@@ -2165,6 +2400,57 @@ def main():
                 ui_link("VLESS · WS/TLS · 443", links["vless_ws_tls"])
                 ui_link("VLESS · HTTPUpgrade/TLS · 443", links["httpupgrade"])
                 ui_note("Treat these links like passwords.")
+            elif choice == "t1":
+                username = _prompt_username()
+                if not username:
+                    continue
+                expiry_days = _prompt_policy_value("Expiry days")
+                if expiry_days is None:
+                    continue
+                max_connections = _prompt_policy_value("Maximum concurrent connections")
+                if max_connections is None:
+                    continue
+                links = add_trojan_client(username, expiry_days, max_connections)
+                ui_msg("ok", "Trojan user {} created".format(username))
+                ui_note("Policy: {}".format(_client_policy_summary(_read_clients()[username])))
+                ui_link("TROJAN · WS/TLS · 443", links["trojan"])
+                ui_note("Treat this link like a password.")
+            elif choice == "t2":
+                clients = trojan_clients()
+                print()
+                ui_top(); ui_header("TROJAN USERS · {}".format(len(clients)))
+                if not clients:
+                    ui_row("{}No Trojan users yet.{}".format(STEEL, _R))
+                for username in sorted(clients):
+                    rec = clients[username]; mx = int(rec.get("max_connections", 0))
+                    ui_row("{}◆ {}{:<14}{} {}exp {}{} {}· max {}{}".format(V3, SILVER, username, _R, STEEL, SILVER,
+                           _format_client_expiry(rec), STEEL, SILVER, mx if mx else "∞") + _R)
+                ui_bot()
+            elif choice == "t3":
+                username = _prompt_username()
+                if username:
+                    if username not in trojan_clients():
+                        raise XrayManagerError("That Trojan client name was not found.")
+                    expiry_days = _prompt_policy_value("Expiry days")
+                    if expiry_days is None:
+                        continue
+                    max_connections = _prompt_policy_value("Maximum concurrent connections")
+                    if max_connections is None:
+                        continue
+                    record = set_client_policy(username, expiry_days, max_connections)
+                    ui_msg("ok", "Renewed {}: {}".format(username, _client_policy_summary(record)))
+            elif choice == "t4":
+                username = _prompt_username()
+                if username:
+                    if ui_input("delete Trojan user {}? [y/N]".format(username)).strip().lower() != "y":
+                        continue
+                    whole = remove_trojan_client(username)
+                    ui_msg("ok", "Trojan user {} {}.".format(
+                        username, "removed" if whole else "profile removed (other routes kept)"))
+            elif choice == "t5":
+                username = _prompt_username()
+                if username:
+                    ui_link("TROJAN · WS/TLS · 443", client_links(username, "trojan"))
             elif choice == "3":
                 state = _read_state()
                 clients = _normalize_clients(state, _read_clients())
@@ -2192,13 +2478,13 @@ def main():
                 username = _prompt_username()
                 if username:
                     remove_client(username)
-                    ui_msg("ok", "Client removed from all 4 Xray routes.")
+                    ui_msg("ok", "Client removed from all of its Xray routes.")
             elif choice == "6":
                 if ui_input("remove managed inbounds + Nginx/HAProxy routes? [y/N]").strip().lower() == "y":
                     remove_feature()
                     ui_msg("ok", "Managed inbounds removed. Xray-core stays installed (disabled).")
             else:
-                ui_msg("warn", "Choose 0–6.")
+                ui_msg("warn", "Choose 0–11.")
         except (XrayManagerError, OSError, subprocess.SubprocessError, ValueError) as exc:
             ui_msg("error", str(exc))
         if choice != "0":

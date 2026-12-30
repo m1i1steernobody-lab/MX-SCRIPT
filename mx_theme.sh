@@ -318,7 +318,7 @@ main_menu() {
         echo
         mx_box_top
         mx_box_header "PROTOCOLS & NETWORK"
-        _mxt_grid 13 "Protocol Manager" 14 "Xray VMess/VLESS" 15 "Port Management" \
+        _mxt_grid 13 "Protocol Manager" 14 "Xray VLESS/Trojan" 15 "Port Management" \
                   16 "Traffic Monitor" 17 "Block Torrent"
         mx_box_bot
 

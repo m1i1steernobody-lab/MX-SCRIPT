@@ -25,6 +25,12 @@ CLIENT_VMESS_PATH = "/mxws-clientvmess_0123456789abcdef"
 CLIENT_VLESS_PATH = "/mxws-clientvless_0123456789abcdef"
 CLIENT_HTTPUPGRADE_PATH = "/mxws-clienthttpup_0123456789abcdef"
 CLIENT_VLESS_WS_TLS_PATH = "/mxws-clienttls_0123456789abcdef"
+TROJAN_PATH = "/trojan"
+CLIENT_TROJAN_PATH = "/trojan-client_0123456789ab"
+TROJAN_LINK_RE = (
+    r"^trojan://(?P<pw>[0-9a-f-]{36})@(?P<d>[^:]+):443\?path=(?P<path>[^&]+)"
+    r"&security=tls&host=(?P=d)&type=ws&sni=(?P=d)&allowInsecure=1&vcn=(?P=d)#(?P<name>.+)$"
+)
 HAPROXY_FIXTURE = """global
     daemon
 defaults
@@ -77,6 +83,24 @@ def sample_client(paths=None, max_connections=0, expires_at=None):
             "vless_ws_tls": CLIENT_VLESS_WS_TLS_PATH,
         },
         "limit_key": "client_key_0123456789",
+        "created_at": 100,
+        "expires_at": expires_at,
+        "max_connections": max_connections,
+    }
+
+
+def trojan_state():
+    state = sample_state()
+    state["trojan_path"] = TROJAN_PATH
+    state["trojan_port"] = 39127
+    return state
+
+
+def trojan_client(path=CLIENT_TROJAN_PATH, max_connections=0, expires_at=None):
+    return {
+        "trojan": str(uuid.uuid4()),
+        "paths": {"trojan": path},
+        "limit_key": "trojan_key_0123456789",
         "created_at": 100,
         "expires_at": expires_at,
         "max_connections": max_connections,
@@ -378,7 +402,7 @@ class XrayManagerTests(unittest.TestCase):
             links = manager.add_client("new-client", expiry_days=3, max_connections=2)
         migrated = apply.call_args.args[1]
         self.assertEqual(
-            {key: migrated["legacy"][key] for key in manager.CLIENT_PROTOCOLS}, legacy
+            {key: migrated["legacy"][key] for key in manager.LEGACY_CLIENT_PROTOCOLS}, legacy
         )
         self.assertEqual(
             migrated["legacy"]["paths"],
@@ -518,7 +542,7 @@ class XrayManagerTests(unittest.TestCase):
         self.assertIn("mx_xray_manager.py", installer)
         self.assertIn("mx_theme.sh", installer)
         self.assertIn("MX_THEME_FILE", menu)
-        self.assertIn('14 "Xray VMess/VLESS"', theme)
+        self.assertIn('14 "Xray VLESS/Trojan"', theme)
         self.assertIn('17 "Block Torrent"', theme)
         self.assertIn("_assert_xray_apply_session_safe", manager_source)
         self.assertIn("no Xray restart", manager_source)
@@ -536,6 +560,216 @@ class XrayManagerTests(unittest.TestCase):
         self.assertIn("client-to-edge hop", readme)
         self.assertIn("remains unverified", readme)
         self.assertIn("deprecation warnings", readme)
+
+    # ── Trojan over WebSocket + TLS ──────────────────────────────────────
+    def test_trojan_inbound_renders_on_loopback_with_password_clients(self):
+        password = str(uuid.uuid4())
+        config = manager.build_server_config(
+            DOMAIN, VMESS_PATH, VLESS_PATH, {"tj": {"trojan": password}},
+            HTTPUPGRADE_PATH, VLESS_WS_TLS_PATH, 39123, 39124, 39125, 39126,
+            trojan_path=TROJAN_PATH, trojan_port=39127,
+        )
+        self.assertEqual(len(config["inbounds"]), 5)
+        trojan = config["inbounds"][-1]
+        self.assertEqual(trojan["protocol"], "trojan")
+        self.assertEqual(trojan["listen"], "127.0.0.1")
+        self.assertEqual(trojan["port"], 39127)
+        self.assertEqual(trojan["tag"], "mxscript-trojan-ws-tls-edge")
+        self.assertEqual(
+            trojan["settings"]["clients"],
+            [{"password": password, "level": 0, "email": "mxscript-tj@local"}],
+        )
+        self.assertEqual(trojan["streamSettings"]["network"], "ws")
+        self.assertEqual(trojan["streamSettings"]["security"], "none")
+        self.assertEqual(trojan["streamSettings"]["wsSettings"]["path"], TROJAN_PATH)
+        # Other inbounds get no Trojan users.
+        for inbound in config["inbounds"][:4]:
+            key = "clients" if "clients" in inbound["settings"] else "users"
+            self.assertEqual(inbound["settings"][key], [])
+
+    def test_legacy_state_renders_without_trojan_inbound(self):
+        config = manager._expected_config(sample_state(), {})
+        self.assertEqual(len(config["inbounds"]), 4)
+        self.assertNotIn("trojan", manager.state_protocols(sample_state()))
+        self.assertIn("trojan", manager.state_protocols(trojan_state()))
+
+    def test_trojan_path_must_be_unique_and_valid(self):
+        with self.assertRaises(manager.XrayManagerError):
+            manager.build_server_config(
+                DOMAIN, VMESS_PATH, VLESS_PATH, {}, HTTPUPGRADE_PATH, VLESS_WS_TLS_PATH,
+                trojan_path=VLESS_WS_TLS_PATH,
+            )
+        with self.assertRaises(manager.XrayManagerError):
+            manager.build_server_config(
+                DOMAIN, VMESS_PATH, VLESS_PATH, {}, HTTPUPGRADE_PATH, VLESS_WS_TLS_PATH,
+                trojan_path=TROJAN_PATH, trojan_port=39126,
+            )
+        with self.assertRaises(manager.XrayManagerError):
+            manager.render_nginx_snippet(
+                VMESS_PATH, VLESS_PATH, HTTPUPGRADE_PATH, VLESS_WS_TLS_PATH,
+                trojan_path=VMESS_PATH,
+            )
+        for bad in ("/", "trojan", "/tro jan", "/../etc", "/trojan;x", "/trojan-short", "/1abc"):
+            with self.assertRaises(manager.XrayManagerError):
+                manager.validate_trojan_path(bad)
+        self.assertEqual(manager.validate_trojan_path(TROJAN_PATH), TROJAN_PATH)
+        state = trojan_state()
+        clients = {"a": trojan_client()}
+        paths = manager._new_client_paths(state, clients, ("trojan",))
+        self.assertRegex(paths["trojan"], r"^/trojan-[A-Za-z0-9_-]{16}$")
+        self.assertNotIn(paths["trojan"], {CLIENT_TROJAN_PATH, TROJAN_PATH})
+        with patch.object(manager, "secrets_token", side_effect=["client_0123456789ab", "fresh_0123456789abc"]):
+            retry = manager._new_client_paths(state, clients, ("trojan",))
+        self.assertEqual(retry["trojan"], "/trojan-fresh_0123456789abc")
+
+    def test_trojan_link_matches_requested_shape_exactly(self):
+        password = "0f8c1c1e-4a3b-4d4e-9f00-123456789abc"
+        link = manager.build_trojan_link(DOMAIN, password, "trojantest", "/trojan")
+        self.assertEqual(
+            link,
+            "trojan://0f8c1c1e-4a3b-4d4e-9f00-123456789abc@example.com:443"
+            "?path=/trojan&security=tls&host=example.com&type=ws&sni=example.com"
+            "&allowInsecure=1&vcn=example.com#trojantest",
+        )
+        generated = manager.build_trojan_link(DOMAIN, password, "u.1", CLIENT_TROJAN_PATH)
+        match = __import__("re").fullmatch(TROJAN_LINK_RE, generated)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group("path"), CLIENT_TROJAN_PATH)
+        self.assertEqual(match.group("name"), "u.1")
+        self.assertEqual(list(parse_qs(urlparse(generated).query)),
+                         ["path", "security", "host", "type", "sni", "allowInsecure", "vcn"])
+
+    def test_trojan_nginx_routes_are_tls_only_and_rewrite_to_loopback(self):
+        snippet = manager.render_nginx_snippet(
+            VMESS_PATH, VLESS_PATH, HTTPUPGRADE_PATH, VLESS_WS_TLS_PATH,
+            39123, 39124, 39125, 39126, trojan_path=TROJAN_PATH, trojan_port=39127,
+        )
+        self.assertEqual(snippet.count("location = "), 5)
+        self.assertIn(
+            "location = /trojan {\n    if ($scheme != https) { return 404; }\n"
+            "    proxy_pass http://127.0.0.1:39127;", snippet,
+        )
+        state = trojan_state()
+        clients = {"full": sample_client(), "tj": trojan_client(max_connections=3)}
+        client_snippet = manager.render_client_nginx_snippet(state, clients)
+        self.assertEqual(client_snippet.count("location = "), 5)
+        self.assertIn(
+            "location = {} {{\n    if ($scheme != https) {{ return 404; }}\n"
+            "    limit_conn {} 3;\n    proxy_pass http://127.0.0.1:39127{};".format(
+                CLIENT_TROJAN_PATH, manager.NGINX_LIMITS_ZONE, TROJAN_PATH),
+            client_snippet,
+        )
+        limits = manager.render_nginx_limits_file(state, clients)
+        self.assertIn('"{}" trojan_key_0123456789;'.format(CLIENT_TROJAN_PATH), limits)
+        with self.assertRaises(manager.XrayManagerError):
+            manager.render_client_nginx_snippet(sample_state(), {"tj": trojan_client()})
+
+    def test_add_trojan_client_migrates_state_and_keeps_existing_clients(self):
+        state = sample_state()
+        existing = sample_client(max_connections=2)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(manager, "_read_state", return_value=state))
+            stack.enter_context(patch.object(manager, "_read_clients", return_value={"old": existing}))
+            apply = stack.enter_context(patch.object(manager, "_apply_clients"))
+            links = manager.add_trojan_client("trojantest", expiry_days=1, max_connections=0)
+        next_state, clients = apply.call_args.args[:2]
+        self.assertIs(apply.call_args.kwargs["previous_state"], state)
+        self.assertEqual(next_state["trojan_path"], "/trojan")
+        self.assertEqual(next_state["trojan_port"], manager.BACKEND_TROJAN_PORT)
+        self.assertEqual(
+            {k: clients["old"][k] for k in manager.LEGACY_CLIENT_PROTOCOLS},
+            {k: existing[k] for k in manager.LEGACY_CLIENT_PROTOCOLS},
+        )
+        self.assertNotIn("trojan", clients["old"])
+        self.assertNotIn("trojan", clients["old"]["paths"])
+        record = clients["trojantest"]
+        self.assertEqual(set(links), {"trojan"})
+        self.assertEqual([p for p in manager.CLIENT_PROTOCOLS if record.get(p)], ["trojan"])
+        self.assertEqual(set(record["paths"]), {"trojan"})
+        self.assertIsNotNone(record["expires_at"])
+        match = __import__("re").fullmatch(TROJAN_LINK_RE, links["trojan"])
+        self.assertEqual(match.group("pw"), record["trojan"])
+        self.assertEqual(match.group("path"), record["paths"]["trojan"])
+        self.assertEqual(match.group("name"), "trojantest")
+        config = manager._expected_config(next_state, manager._normalize_clients(next_state, clients))
+        self.assertEqual(config["inbounds"][-1]["settings"]["clients"][0]["password"], record["trojan"])
+
+    def test_remove_trojan_client_drops_only_trojan_profile(self):
+        state = trojan_state()
+        full = sample_client()
+        full["trojan"] = str(uuid.uuid4())
+        full["paths"]["trojan"] = "/trojan-mixedclient_0123"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(manager, "_read_state", return_value=state))
+            stack.enter_context(patch.object(
+                manager, "_read_clients",
+                return_value={"tj": trojan_client(), "both": json.loads(json.dumps(full))}))
+            apply = stack.enter_context(patch.object(manager, "_apply_clients"))
+            self.assertTrue(manager.remove_trojan_client("tj"))
+            self.assertNotIn("tj", apply.call_args.args[1])
+            self.assertFalse(manager.remove_trojan_client("both"))
+            kept = apply.call_args.args[1]["both"]
+            with self.assertRaises(manager.XrayManagerError):
+                manager.remove_trojan_client("missing")
+        self.assertNotIn("trojan", kept)
+        self.assertNotIn("trojan", kept["paths"])
+        self.assertEqual(kept["vless"], full["vless"])
+
+    def test_trojan_clients_expire_like_other_clients(self):
+        state = trojan_state()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(manager, "_read_state", return_value=state))
+            stack.enter_context(patch.object(manager, "STATE_FILE", Path(__file__)))
+            stack.enter_context(patch.object(manager, "_read_clients", return_value={
+                "tj-old": trojan_client(expires_at=50),
+                "tj-new": trojan_client(path="/trojan-other_0123456789", expires_at=500)}))
+            apply = stack.enter_context(patch.object(manager, "_apply_clients"))
+            self.assertEqual(manager.cleanup_expired_clients(now=100), 1)
+        self.assertEqual(set(apply.call_args.args[1]), {"tj-new"})
+
+    def test_new_trojan_inbound_and_users_apply_live_without_restart(self):
+        state = trojan_state()
+        old_config = manager._expected_config(sample_state(), {"full": sample_client()})
+        clients = {"full": sample_client(), "tj": trojan_client()}
+        clients["full"]["vmess"] = old_config["inbounds"][0]["settings"]["clients"][0]["id"]
+        clients["full"]["vless"] = old_config["inbounds"][1]["settings"]["users"][0]["id"]
+        clients["full"]["vless_ws_tls"] = old_config["inbounds"][2]["settings"]["users"][0]["id"]
+        clients["full"]["httpupgrade"] = old_config["inbounds"][3]["settings"]["users"][0]["id"]
+        new_config = manager._expected_config(state, clients)
+        with patch.object(manager, "_api_is_live", return_value=True):
+            self.assertTrue(manager._hot_apply_possible(old_config, new_config))
+            changed = json.loads(json.dumps(new_config))
+            changed["inbounds"][0]["port"] = 40000
+            self.assertFalse(manager._hot_apply_possible(old_config, changed))
+            reordered = json.loads(json.dumps(new_config))
+            reordered["inbounds"].insert(0, reordered["inbounds"].pop())
+            self.assertFalse(manager._hot_apply_possible(old_config, reordered))
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            payload = None
+            if cmd[2] in ("adi", "adu"):
+                payload = json.loads(Path(cmd[-1]).read_text(encoding="utf-8"))
+            calls.append((cmd[2], payload))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager, "XRAY_CONFIG", Path(directory) / "config.json"))
+                stack.enter_context(patch.object(manager.subprocess, "run", side_effect=fake_run))
+                manager._hot_apply_users(old_config, new_config)
+            self.assertEqual([c[0] for c in calls], ["adi"])
+            added = calls[0][1]["inbounds"][0]
+            self.assertEqual(added["protocol"], "trojan")
+            self.assertEqual(added["settings"]["clients"][0]["password"], clients["tj"]["trojan"])
+            # remove a trojan user live
+            calls.clear()
+            after = manager._expected_config(state, {"full": clients["full"]})
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(manager, "XRAY_CONFIG", Path(directory) / "config.json"))
+                stack.enter_context(patch.object(manager.subprocess, "run", side_effect=fake_run))
+                manager._hot_apply_users(new_config, after)
+        self.assertEqual([c[0] for c in calls], ["rmu"])
 
     def test_ssh_session_routed_from_this_server_is_detected(self):
         self.assertTrue(
