@@ -20,7 +20,7 @@ The logo asset is `assets/misteerx-logo.png` and is used by the OpenVPN portal.
 
 - SSH account creation, editing, expiry, locks, trials, traffic quotas, and usage tracking
 - OpenVPN suite, WebSocket-to-SSH bridge, DNSTT, BadVPN/UDPGW, ZiVPN, certificates, and proxy management
-- Optional Xray manager for VMess-WS-TLS, VLESS-WS, VLESS-WS-TLS, VLESS-HTTPUpgrade, and Trojan-WS-TLS
+- Optional Xray manager for VMess-WS-TLS, VLESS-WS, VLESS-WS-TLS, VLESS-HTTPUpgrade, and Trojan-WS (TLS 443 and non-TLS 80)
 - User data backup and restore, service management, monitoring, and cleanup
 - Responsive terminal dashboard and web portal with a violet/silver theme
 
@@ -36,14 +36,24 @@ Client expiry is enforced from stored timestamps by a systemd cleanup timer that
 
 Xray-core 26.12.22 accepted the generated configuration in a real `xray run -test` check. That release emitted deprecation warnings for VMess, WebSocket, and HTTPUpgrade, so revalidate these transports when updating Xray-core.
 
-### Trojan-WS-TLS
+### Trojan-WS (TLS 443 + non-TLS 80)
 
-The manager's **Trojan · WS/TLS · 443** section creates, lists, renews (expiry / max connections), deletes, and shows links for Trojan users. Trojan listens only on `127.0.0.1:39127` (override with `MX_XRAY_TROJAN_PORT`) behind the same HAProxy/Nginx TLS edge on port 443 as VLESS-WS-TLS, and its Nginx route returns 404 for anything that is not HTTPS. Each Trojan user gets a generated WebSocket path in the `/trojan-<random>` style (the prefix can be changed with `MX_XRAY_TROJAN_PATH`, e.g. `/trojan`), unique among all managed paths, so expiry and per-client connection caps work exactly like the other transports. The Trojan password is a fresh UUID. Links use this field order:
+The manager's **Trojan · WS · TLS 443 / NTLS 80** section creates, lists, renews (expiry / max connections), deletes, and shows links for Trojan users. Trojan listens only on `127.0.0.1:39127` (override with `MX_XRAY_TROJAN_PORT`). Each Trojan user gets a generated WebSocket path in the `/trojan-<random>` style (the prefix can be changed with `MX_XRAY_TROJAN_PATH`, e.g. `/trojan`), unique among all managed paths. The Trojan password is a fresh UUID.
+
+Like VLESS-WS, the same account is reachable two ways, with the same password and path and the same backend inbound:
+
+- **TLS on 443** through the shared HAProxy/Nginx TLS edge.
+- **Without TLS on port 80**: the HAProxy port-80 route (`# MX-SCRIPT Xray VLESS-WS port-80 route`) matches only generated VLESS-WS and Trojan-WS request paths exactly and sends them to `nginx_cleartext`; every other port-80 request, including SSH-WS, keeps going to the WS-to-SSH bridge, and raw SSH still goes to sshd. The `/trojan` base path is never routed on port 80 by itself. The route reads the whole buffered request line, so short WebSocket requests (under 256 bytes) match too; older installs' fixed 256-byte route is migrated automatically.
+
+The per-client connection cap is one Nginx limit on the user's path, so it counts port-80 and port-443 connections together. Expiry, renewals, and removals cover both links. Links use this field order:
 
 ```
 trojan://<password>@<domain>:443?path=/trojan-<id>&security=tls&host=<domain>&type=ws&sni=<domain>&allowInsecure=1&vcn=<domain>#<username>
+trojan://<password>@<domain>:80?path=/trojan-<id>&security=none&host=<domain>&type=ws#<username>
 ```
 
-The first Trojan user on an existing install adds the Trojan inbound and Nginx route live (Xray API `adi`, Nginx graceful reload); existing VMess/VLESS users, SSH, and WS-SSH routes are untouched. `python3 mx_xray_manager.py --trojan-link <user>` prints a user's link.
+The port-80 link carries no TLS between the client and the edge; use it only where that is acceptable.
+
+The first Trojan user on an existing install adds the Trojan inbound and Nginx route live (Xray API `adi`, Nginx and HAProxy graceful reloads); existing VMess/VLESS users, SSH, and WS-SSH routes are untouched. Installs from the TLS-only Trojan release migrate on the next client change or upgrade: the port-80 route gains the existing Trojan paths without an Xray restart. `python3 mx_xray_manager.py --trojan-link <user>` prints both links; add `--tls` or `--ntls` to print one.
 
 Third-party components retain their own licenses and notices.

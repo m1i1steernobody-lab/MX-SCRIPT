@@ -73,7 +73,15 @@ EXPIRY_TIMER_FILE = Path("/etc/systemd/system/mxscript-xray-expiry.timer")
 CLIENT_PROTOCOLS = ("vmess", "vless", "vless_ws_tls", "httpupgrade", "trojan")
 LEGACY_CLIENT_PROTOCOLS = ("vmess", "vless", "vless_ws_tls", "httpupgrade")
 # Transports that must only be reachable through the TLS (HTTPS/443) edge.
-TLS_ONLY_PROTOCOLS = ("vless_ws_tls", "trojan")
+# Trojan-WS is served on both edges from the same per-user path: TLS on 443
+# and cleartext on port 80 (HAProxy port-80 route -> nginx_cleartext), exactly
+# like VLESS-WS, so one account/password gives a TLS link and a non-TLS link.
+TLS_ONLY_PROTOCOLS = ("vless_ws_tls",)
+# Before Trojan was served on port 80 its routes were TLS-only; recognised so an
+# existing install migrates instead of being refused as hand-edited.
+LEGACY_TLS_ONLY_PROTOCOLS = ("vless_ws_tls", "trojan")
+# Transports whose per-user paths are routed by the HAProxy port-80 marker route.
+CLEARTEXT_ROUTE_PROTOCOLS = ("vless", "trojan")
 CLIENT_PATH_STATE_KEYS = {
     "vmess": "vmess_path",
     "vless": "vless_path",
@@ -158,8 +166,13 @@ def _normalize_ws_paths(paths):
     return normalized
 
 
-def render_haproxy_vless_ws_route(paths):
-    """Match only generated cleartext VLESS-WS request paths and send them to Nginx."""
+def render_haproxy_vless_ws_route(paths, legacy_payload=False):
+    """Match only generated cleartext VLESS-WS/Trojan-WS request paths and send them to Nginx.
+
+    The multi-path ACL reads the whole buffered request (req.payload(0,0)), so a
+    short WebSocket request (under 256 bytes) still matches; legacy_payload=True
+    renders the older fixed 256-byte form, recognised only to migrate it.
+    """
     paths = _normalize_ws_paths(paths)
     if not paths:
         return ""
@@ -169,7 +182,9 @@ def render_haproxy_vless_ws_route(paths):
         acl = 'req.payload(0,{}) -m beg "{}"'.format(sample_length, request_prefix)
     else:
         alternatives = "|".join(path[1:] for path in paths)
-        acl = 'req.payload(0,256) -m reg "^GET /({}) HTTP/1\\."'.format(alternatives)
+        acl = 'req.payload(0,{}) -m reg "^GET /({}) HTTP/1\\."'.format(
+            256 if legacy_payload else 0, alternatives
+        )
     return (
         "    {}\n".format(HAPROXY_ROUTE_MARKER)
         + "    acl mxscript_xray_vless_ws {}\n".format(acl)
@@ -235,8 +250,8 @@ def inject_haproxy_vless_ws_route(text, paths):
     return text[:start] + block + text[end:]
 
 
-def remove_haproxy_vless_ws_route(text, paths):
-    route = render_haproxy_vless_ws_route(paths)
+def remove_haproxy_vless_ws_route(text, paths, legacy_payload=False):
+    route = render_haproxy_vless_ws_route(paths, legacy_payload)
     backend_route = render_haproxy_vless_ws_backend_route()
     start, end = _haproxy_section_bounds(text, "frontend port_80_edge")
     block = text[start:end]
@@ -258,14 +273,14 @@ def remove_haproxy_vless_ws_route(text, paths):
     return text[:start] + block + text[end:]
 
 
-def replace_haproxy_vless_ws_route(text, old_paths, new_paths):
+def replace_haproxy_vless_ws_route(text, old_paths, new_paths, old_legacy_payload=False):
     old_paths = _normalize_ws_paths(old_paths)
     new_paths = _normalize_ws_paths(new_paths)
     has_marker = HAPROXY_ROUTE_MARKER in text or HAPROXY_BACKEND_ROUTE_MARKER in text
     if has_marker:
         if not old_paths:
             raise XrayManagerError("The existing HAProxy Xray route cannot be identified safely.")
-        text = remove_haproxy_vless_ws_route(text, old_paths)
+        text = remove_haproxy_vless_ws_route(text, old_paths, old_legacy_payload)
     if new_paths:
         text = inject_haproxy_vless_ws_route(text, new_paths)
     return text
@@ -594,16 +609,28 @@ def build_vless_httpupgrade_link(domain, client_id, username, path, port=443):
     )
 
 
-def build_trojan_link(domain, password, username, path, port=443):
-    """Build a Trojan-WS-TLS share link in the field order MX-SCRIPT users expect."""
+def build_trojan_ntls_link(domain, password, username, path, port=80):
+    """Build the cleartext Trojan-WS link (port 80, no TLS) for a Trojan account."""
+    return build_trojan_link(domain, password, username, path, port=port, tls=False)
+
+
+def build_trojan_link(domain, password, username, path, port=443, tls=True):
+    """Build a Trojan-WS share link in the field order MX-SCRIPT users expect.
+
+    tls=True gives the 443 TLS link; tls=False gives the cleartext port-80 link
+    for the same account, password, and path.
+    """
     from urllib.parse import quote
 
     domain = validate_domain(domain)
     validate_username(username)
     validate_ws_path(path)
-    query = "path={}&security=tls&host={}&type=ws&sni={}&allowInsecure=1&vcn={}".format(
-        quote(path, safe="/"), domain, domain, domain
-    )
+    if tls:
+        query = "path={}&security=tls&host={}&type=ws&sni={}&allowInsecure=1&vcn={}".format(
+            quote(path, safe="/"), domain, domain, domain
+        )
+    else:
+        query = "path={}&security=none&host={}&type=ws".format(quote(path, safe="/"), domain)
     return "trojan://{}@{}:{}?{}#{}".format(
         uuid.UUID(password), domain, port, query, quote(username, safe="")
     )
@@ -620,6 +647,7 @@ def render_nginx_snippet(
     vless_ws_tls_port=39126,
     trojan_path=None,
     trojan_port=39127,
+    trojan_tls_only=False,
 ):
     validate_ws_path(vmess_path)
     validate_ws_path(vless_path)
@@ -637,7 +665,7 @@ def render_nginx_snippet(
         raise XrayManagerError("Each Xray transport must use a separate WebSocket/HTTP path.")
     blocks = []
     for path, port in routes:
-        tls_only = path in (vless_ws_tls_path, trojan_path)
+        tls_only = path == vless_ws_tls_path or (trojan_tls_only and path == trojan_path)
         tls_guard = "    if ($scheme != https) { return 404; }\n" if tls_only else ""
         blocks.append(
             "location = {path} {{\n"
@@ -710,7 +738,7 @@ def _client_route_specs(state, clients):
     return [specs[path] for path in sorted(specs)]
 
 
-def _state_nginx_snippet(state):
+def _state_nginx_snippet(state, legacy=False):
     return render_nginx_snippet(
         state["vmess_path"],
         state["vless_path"],
@@ -720,25 +748,32 @@ def _state_nginx_snippet(state):
         state["vless_port"],
         state["httpupgrade_port"],
         state["vless_ws_tls_port"],
-        **_trojan_kwargs(state)
+        **_trojan_kwargs(state, legacy)
     )
 
 
-def _trojan_kwargs(state):
+def _trojan_kwargs(state, legacy=False):
     if "trojan" not in state_protocols(state):
         return {}
-    return {"trojan_path": state["trojan_path"], "trojan_port": int(state["trojan_port"])}
+    kwargs = {"trojan_path": state["trojan_path"], "trojan_port": int(state["trojan_port"])}
+    if legacy:
+        kwargs["trojan_tls_only"] = True
+    return kwargs
 
 
-def render_client_nginx_snippet(state, clients):
-    """Render exact per-client paths, rewritten to the fixed loopback Xray paths."""
+def render_client_nginx_snippet(state, clients, legacy=False):
+    """Render exact per-client paths, rewritten to the fixed loopback Xray paths.
+
+    legacy=True renders the pre-port-80 layout (Trojan TLS-only) for migration checks.
+    """
     if not clients:
-        return _state_nginx_snippet(state)
+        return _state_nginx_snippet(state, legacy)
+    tls_only_protocols = LEGACY_TLS_ONLY_PROTOCOLS if legacy else TLS_ONLY_PROTOCOLS
     blocks = []
     for spec in _client_route_specs(state, clients):
         tls_guard = (
             "    if ($scheme != https) { return 404; }\n"
-            if spec["protocol"] in TLS_ONLY_PROTOCOLS
+            if spec["protocol"] in tls_only_protocols
             else ""
         )
         limit_line = (
@@ -806,6 +841,53 @@ def _client_paths_for_protocol(state, clients, protocol):
     if not paths:
         paths.append(validate_ws_path(state[state_key]))
     return paths
+
+
+def _trojan_client_paths(state, clients):
+    """Public Trojan paths actually owned by clients (no base-path fallback)."""
+    if "trojan" not in state_protocols(state):
+        return []
+    paths = []
+    for username in sorted(clients):
+        record = clients[username]
+        if not record.get("trojan"):
+            continue
+        client_paths = record.get("paths") if isinstance(record.get("paths"), dict) else {}
+        path = validate_ws_path(client_paths.get("trojan", state["trojan_path"]))
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _cleartext_route_paths(state, clients, include_trojan=True):
+    """Paths the HAProxy port-80 route sends to nginx_cleartext: VLESS-WS + Trojan-WS."""
+    paths = list(_client_paths_for_protocol(state, clients, "vless"))
+    if include_trojan:
+        for path in _trojan_client_paths(state, clients):
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _installed_cleartext_route(state, clients, frontend_text):
+    """(paths, legacy_payload) of the port-80 route present now, or None.
+
+    Besides the current form it recognises routes written by earlier releases: a
+    VLESS-only route (before Trojan was served on port 80) and the fixed 256-byte
+    payload ACL; both are migrated on the next apply.
+    """
+    combined = _cleartext_route_paths(state, clients)
+    vless_only = _cleartext_route_paths(state, clients, include_trojan=False)
+    for paths in (combined, vless_only):
+        for legacy_payload in (False, True):
+            if render_haproxy_vless_ws_route(paths, legacy_payload) in frontend_text:
+                return paths, legacy_payload
+    return None
+
+
+def _installed_cleartext_route_paths(state, clients, frontend_text):
+    found = _installed_cleartext_route(state, clients, frontend_text)
+    return found[0] if found else None
 
 
 def _matching_brace(text, open_index):
@@ -1184,14 +1266,17 @@ def _assert_current_config_is_managed(state, clients):
             "The Xray config differs from MX-SCRIPT's managed version; no overwrite was made."
         )
     if clients and not _clients_have_policy_metadata(clients):
-        expected_snippet = _state_nginx_snippet(state)
+        expected_snippets = (_state_nginx_snippet(state), _state_nginx_snippet(state, legacy=True))
     else:
-        expected_snippet = render_client_nginx_snippet(state, clients)
+        expected_snippets = (
+            render_client_nginx_snippet(state, clients),
+            render_client_nginx_snippet(state, clients, legacy=True),
+        )
     try:
         snippet = NGINX_SNIPPET.read_text(encoding="utf-8")
     except OSError:
         raise XrayManagerError("The managed Nginx route file is missing; no change was made.")
-    if snippet != expected_snippet:
+    if snippet not in expected_snippets:
         raise XrayManagerError("The managed Nginx route file was changed; no overwrite was made.")
     if state.get("client_policy_schema", 0) >= POLICY_SCHEMA_VERSION:
         try:
@@ -1204,9 +1289,6 @@ def _assert_current_config_is_managed(state, clients):
             raise XrayManagerError(
                 "The managed Nginx connection-limit file was changed; no overwrite was made."
             )
-    expected_route = render_haproxy_vless_ws_route(
-        _client_paths_for_protocol(state, clients, "vless")
-    )
     expected_backend = render_haproxy_vless_ws_backend_route()
     try:
         haproxy_text = HAPROXY_FILE.read_text(encoding="utf-8")
@@ -1214,7 +1296,10 @@ def _assert_current_config_is_managed(state, clients):
         raise XrayManagerError("Could not read HAProxy config: {}".format(exc))
     start, end = _haproxy_section_bounds(haproxy_text, "frontend port_80_edge")
     frontend = haproxy_text[start:end]
-    if expected_route not in frontend or expected_backend not in frontend:
+    if (
+        _installed_cleartext_route_paths(state, clients, frontend) is None
+        or expected_backend not in frontend
+    ):
         raise XrayManagerError("The managed Xray HAProxy route was changed; no overwrite was made.")
 
 
@@ -1429,14 +1514,18 @@ def _apply_clients(state, clients, start_xray=True, previous_state=None):
     next_config = _expected_config(state, clients)
     next_snippet = render_client_nginx_snippet(state, clients)
     next_limits = render_nginx_limits_file(state, clients)
-    old_vless_paths = _client_paths_for_protocol(state, previous_clients, "vless")
-    next_vless_paths = _client_paths_for_protocol(state, clients, "vless")
+    next_vless_paths = _cleartext_route_paths(state, clients)
     try:
         current_haproxy = HAPROXY_FILE.read_text(encoding="utf-8")
     except OSError as exc:
         raise XrayManagerError("Could not read HAProxy config: {}".format(exc))
+    _fs, _fe = _haproxy_section_bounds(current_haproxy, "frontend port_80_edge")
+    installed = _installed_cleartext_route(state, previous_clients, current_haproxy[_fs:_fe])
+    old_vless_paths, old_legacy_payload = installed or (
+        _cleartext_route_paths(state, previous_clients), False
+    )
     next_haproxy = replace_haproxy_vless_ws_route(
-        current_haproxy, old_vless_paths, next_vless_paths
+        current_haproxy, old_vless_paths, next_vless_paths, old_legacy_payload
     )
 
     XRAY_CONFIG.parent.mkdir(parents=True, exist_ok=True)
@@ -1690,11 +1779,20 @@ def upgrade_existing(start_xray=False):
         raise XrayManagerError("Could not read the managed Nginx route file: {}".format(exc))
     if existing_limits is not None and existing_limits != limits_expected and not policy_schema_is_current:
         raise XrayManagerError("An existing Nginx connection-limit file is not owned by this manager.")
+    try:
+        haproxy_text = HAPROXY_FILE.read_text(encoding="utf-8")
+        _fs, _fe = _haproxy_section_bounds(haproxy_text, "frontend port_80_edge")
+        port80_route_current = render_haproxy_vless_ws_route(
+            _cleartext_route_paths(state, normalized)
+        ) in haproxy_text[_fs:_fe]
+    except OSError as exc:
+        raise XrayManagerError("Could not read HAProxy config: {}".format(exc))
     if (
         not policy_schema_is_current
         or normalized != current
         or existing_limits != limits_expected
         or existing_snippet != snippet_expected
+        or not port80_route_current
     ):
         _apply_clients(state, normalized, start_xray=start_xray)
     if start_xray:
@@ -1934,6 +2032,7 @@ LINK_BUILDERS = {
     "httpupgrade": build_vless_httpupgrade_link,
     "vless_ws_tls": build_vless_ws_tls_link,
     "trojan": build_trojan_link,
+    "trojan_ntls": build_trojan_ntls_link,
 }
 
 
@@ -1947,6 +2046,11 @@ def _client_links(state, username, record):
         links[protocol] = LINK_BUILDERS[protocol](
             state["domain"], record[protocol], username, path
         )
+        if protocol == "trojan":
+            # Same account, password, and path over the cleartext port-80 edge.
+            links["trojan_ntls"] = build_trojan_ntls_link(
+                state["domain"], record[protocol], username, path
+            )
     return links
 
 
@@ -1997,7 +2101,7 @@ def client_links(username, protocol=None):
     links = _client_links(state, username, clients[username])
     if protocol is not None:
         if protocol not in links:
-            raise XrayManagerError("That client has no {} profile.".format(protocol))
+            raise XrayManagerError("That client has no {} profile.".format(protocol.split("_")[0]))
         return links[protocol]
     return links
 
@@ -2081,15 +2185,20 @@ def remove_feature():
         current_haproxy = HAPROXY_FILE.read_text(encoding="utf-8")
     except OSError as exc:
         raise XrayManagerError("Could not read HAProxy config: {}".format(exc))
+    _fs, _fe = _haproxy_section_bounds(current_haproxy, "frontend port_80_edge")
+    installed = _installed_cleartext_route(state, clients, current_haproxy[_fs:_fe])
     modified_haproxy = remove_haproxy_vless_ws_route(
-        current_haproxy, _client_paths_for_protocol(state, clients, "vless")
+        current_haproxy,
+        *(installed or (_cleartext_route_paths(state, clients), False))
     )
     try:
         snippet = NGINX_SNIPPET.read_text(encoding="utf-8")
     except OSError:
         raise XrayManagerError("The managed Nginx route file is missing; no change was made.")
-    expected_snippet = render_client_nginx_snippet(state, clients)
-    if snippet != expected_snippet:
+    if snippet not in (
+        render_client_nginx_snippet(state, clients),
+        render_client_nginx_snippet(state, clients, legacy=True),
+    ):
         raise XrayManagerError("The managed Nginx route file was changed; no change was made.")
     try:
         limits_file = NGINX_LIMITS_FILE.read_text(encoding="utf-8")
@@ -2246,7 +2355,7 @@ def ui_status_rows():
                ("{}●{} {}Expiry timer{}".format(OK, _R, SILVER, _R) if tm else "{}○{} {}Expiry timer{}".format(BAD, _R, DIM, _R))))
         ui_kv("ROUTES", "VMess-WS/TLS · VLESS-WS/80 · WS/TLS · HTTPUpgrade", STEEL)
         if "trojan" in state_protocols(state):
-            ui_kv("TROJAN", "WS/TLS · 443 · {} users".format(
+            ui_kv("TROJAN", "WS · TLS 443 / NTLS 80 · {} users".format(
                 sum(1 for r in clients.values() if r.get("trojan"))), STEEL)
         else:
             ui_kv("TROJAN", "enabled on first Trojan user (live, no restart)", STEEL)
@@ -2263,10 +2372,10 @@ def ui_menu():
     ui_item(1, "Add client + share links"); ui_item(2, "List clients & policies")
     ui_item(3, "Change expiry / max conn"); ui_item(4, "Remove client")
     ui_bot(); print()
-    ui_top(); ui_header("TROJAN · WS/TLS · 443")
-    ui_item(7, "Create Trojan user + link"); ui_item(8, "List Trojan users")
+    ui_top(); ui_header("TROJAN · WS · TLS 443 / NTLS 80")
+    ui_item(7, "Create Trojan user + links"); ui_item(8, "List Trojan users")
     ui_item(9, "Renew Trojan user (expiry / max)"); ui_item(10, "Delete Trojan user", danger=True)
-    ui_item(11, "Show Trojan link")
+    ui_item(11, "Show Trojan links (TLS 443 + NTLS 80)")
     ui_bot(); print()
     ui_top(); ui_header("SETUP")
     ui_item(5, "Install managed inbounds"); ui_item(6, "Remove managed inbounds", danger=True)
@@ -2285,7 +2394,7 @@ def _status_text():
         return "Installed for {} ({}) with {} client(s); Xray {} / expiry {}".format(
             state["domain"],
             "VMess-WS/TLS + VLESS-WS/80 + VLESS-WS/TLS + VLESS-HTTPUpgrade/TLS"
-            + (" + Trojan-WS/TLS" if "trojan" in state_protocols(state) else ""),
+            + (" + Trojan-WS/TLS + Trojan-WS/80" if "trojan" in state_protocols(state) else ""),
             len(clients),
             xray_status,
             timer_status,
@@ -2326,11 +2435,32 @@ def main():
     if sys.argv[1:] == ["--render-haproxy-vless-ws-backend-route"]:
         sys.stdout.write(render_haproxy_vless_ws_backend_route())
         return 0
-    if sys.argv[1:2] == ["--trojan-link"] and len(sys.argv) == 3:
+    if sys.argv[1:2] == ["--trojan-link"] and len(sys.argv) in (3, 4):
+        # --trojan-link <user> [--tls|--ntls]: both links by default, one with a flag.
+        which = sys.argv[3] if len(sys.argv) == 4 else ""
+        if which not in ("", "--tls", "--ntls"):
+            print("[ERROR] Use --tls or --ntls to print one Trojan link.", file=sys.stderr)
+            return 2
         try:
-            print(client_links(sys.argv[2], "trojan"))
+            if which == "--tls":
+                print(client_links(sys.argv[2], "trojan"))
+            elif which == "--ntls":
+                print(client_links(sys.argv[2], "trojan_ntls"))
+            else:
+                print(client_links(sys.argv[2], "trojan"))
+                print(client_links(sys.argv[2], "trojan_ntls"))
             return 0
         except (XrayManagerError, KeyError) as exc:
+            print("[ERROR] {}".format(exc), file=sys.stderr)
+            return 1
+    if sys.argv[1:] == ["--upgrade-existing"]:
+        # Re-render managed routes for this release (e.g. add Trojan paths to the
+        # port-80 route); client changes stay live, Xray is not restarted.
+        try:
+            changed = upgrade_existing(start_xray=False)
+            print("Xray routes are up to date." if changed else "Xray manager is not installed.")
+            return 0
+        except (XrayManagerError, OSError, subprocess.SubprocessError) as exc:
             print("[ERROR] {}".format(exc), file=sys.stderr)
             return 1
     if sys.argv[1:] == ["--cleanup-expired"]:
@@ -2414,6 +2544,7 @@ def main():
                 ui_msg("ok", "Trojan user {} created".format(username))
                 ui_note("Policy: {}".format(_client_policy_summary(_read_clients()[username])))
                 ui_link("TROJAN · WS/TLS · 443", links["trojan"])
+                ui_link("TROJAN · WS · 80", links["trojan_ntls"], "no TLS")
                 ui_note("Treat this link like a password.")
             elif choice == "t2":
                 clients = trojan_clients()
@@ -2450,7 +2581,11 @@ def main():
             elif choice == "t5":
                 username = _prompt_username()
                 if username:
-                    ui_link("TROJAN · WS/TLS · 443", client_links(username, "trojan"))
+                    links = client_links(username)
+                    if "trojan" not in links:
+                        raise XrayManagerError("That Trojan client name was not found.")
+                    ui_link("TROJAN · WS/TLS · 443", links["trojan"])
+                    ui_link("TROJAN · WS · 80", links["trojan_ntls"], "no TLS")
             elif choice == "3":
                 state = _read_state()
                 clients = _normalize_clients(state, _read_clients())

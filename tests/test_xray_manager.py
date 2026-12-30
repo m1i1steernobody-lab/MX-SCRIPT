@@ -639,22 +639,21 @@ class XrayManagerTests(unittest.TestCase):
         self.assertEqual(list(parse_qs(urlparse(generated).query)),
                          ["path", "security", "host", "type", "sni", "allowInsecure", "vcn"])
 
-    def test_trojan_nginx_routes_are_tls_only_and_rewrite_to_loopback(self):
+    def test_trojan_nginx_routes_serve_both_edges_and_rewrite_to_loopback(self):
         snippet = manager.render_nginx_snippet(
             VMESS_PATH, VLESS_PATH, HTTPUPGRADE_PATH, VLESS_WS_TLS_PATH,
             39123, 39124, 39125, 39126, trojan_path=TROJAN_PATH, trojan_port=39127,
         )
         self.assertEqual(snippet.count("location = "), 5)
         self.assertIn(
-            "location = /trojan {\n    if ($scheme != https) { return 404; }\n"
-            "    proxy_pass http://127.0.0.1:39127;", snippet,
+            "location = /trojan {\n    proxy_pass http://127.0.0.1:39127;", snippet,
         )
         state = trojan_state()
         clients = {"full": sample_client(), "tj": trojan_client(max_connections=3)}
         client_snippet = manager.render_client_nginx_snippet(state, clients)
         self.assertEqual(client_snippet.count("location = "), 5)
         self.assertIn(
-            "location = {} {{\n    if ($scheme != https) {{ return 404; }}\n"
+            "location = {} {{\n"
             "    limit_conn {} 3;\n    proxy_pass http://127.0.0.1:39127{};".format(
                 CLIENT_TROJAN_PATH, manager.NGINX_LIMITS_ZONE, TROJAN_PATH),
             client_snippet,
@@ -683,7 +682,12 @@ class XrayManagerTests(unittest.TestCase):
         self.assertNotIn("trojan", clients["old"])
         self.assertNotIn("trojan", clients["old"]["paths"])
         record = clients["trojantest"]
-        self.assertEqual(set(links), {"trojan"})
+        self.assertEqual(set(links), {"trojan", "trojan_ntls"})
+        self.assertEqual(
+            links["trojan_ntls"],
+            "trojan://{}@example.com:80?path={}&security=none&host=example.com&type=ws#trojantest".format(
+                record["trojan"], record["paths"]["trojan"]),
+        )
         self.assertEqual([p for p in manager.CLIENT_PROTOCOLS if record.get(p)], ["trojan"])
         self.assertEqual(set(record["paths"]), {"trojan"})
         self.assertIsNotNone(record["expires_at"])
@@ -693,6 +697,137 @@ class XrayManagerTests(unittest.TestCase):
         self.assertEqual(match.group("name"), "trojantest")
         config = manager._expected_config(next_state, manager._normalize_clients(next_state, clients))
         self.assertEqual(config["inbounds"][-1]["settings"]["clients"][0]["password"], record["trojan"])
+
+    def test_trojan_ntls_link_matches_requested_shape_exactly(self):
+        password = "0f8c1c1e-4a3b-4d4e-9f00-123456789abc"
+        self.assertEqual(
+            manager.build_trojan_ntls_link(DOMAIN, password, "trojantest", "/trojan-9KPpNRQ9D63n1dp2"),
+            "trojan://0f8c1c1e-4a3b-4d4e-9f00-123456789abc@example.com:80"
+            "?path=/trojan-9KPpNRQ9D63n1dp2&security=none&host=example.com&type=ws#trojantest",
+        )
+        state = trojan_state()
+        record = trojan_client()
+        links = manager._client_links(state, "tj", record)
+        self.assertEqual(set(links), {"trojan", "trojan_ntls"})
+        tls, ntls = urlparse(links["trojan"]), urlparse(links["trojan_ntls"])
+        self.assertEqual((tls.username, tls.port), (record["trojan"], 443))
+        self.assertEqual((ntls.username, ntls.port), (record["trojan"], 80))
+        self.assertEqual(parse_qs(tls.query)["path"], parse_qs(ntls.query)["path"])
+        self.assertEqual(parse_qs(ntls.query)["security"], ["none"])
+        self.assertNotIn("sni", parse_qs(ntls.query))
+        # VLESS-only clients get no Trojan links.
+        self.assertNotIn("trojan_ntls", manager._client_links(state, "full", sample_client()))
+
+    def test_port80_route_matches_vless_and_only_generated_trojan_paths(self):
+        state = trojan_state()
+        clients = {"full": sample_client(), "tj": trojan_client(max_connections=3)}
+        paths = manager._cleartext_route_paths(state, clients)
+        self.assertEqual(paths, [CLIENT_VLESS_PATH, CLIENT_TROJAN_PATH])
+        # The Trojan base path is never routed on 80 by itself; no Trojan users => VLESS only.
+        self.assertEqual(manager._cleartext_route_paths(state, {"full": sample_client()}), [CLIENT_VLESS_PATH])
+        self.assertNotIn(TROJAN_PATH, paths)
+        route = manager.render_haproxy_vless_ws_route(paths)
+        self.assertIn("|trojan-client_0123456789ab) HTTP/1", route)
+        acl = __import__("re").search(r'-m reg "(.+)"', route).group(1).replace("\\\\", "\\")
+        rx = __import__("re").compile(acl)
+        self.assertTrue(rx.match("GET {} HTTP/1.1\r\n".format(CLIENT_TROJAN_PATH)))
+        self.assertTrue(rx.match("GET {} HTTP/1.1\r\n".format(CLIENT_VLESS_PATH)))
+        for other in ("GET / HTTP/1.1", "GET /trojan HTTP/1.1", "GET /ssh HTTP/1.1",
+                      "GET {}x HTTP/1.1".format(CLIENT_TROJAN_PATH), "SSH-2.0-OpenSSH"):
+            self.assertIsNone(rx.match(other), other)
+        updated = manager.inject_haproxy_vless_ws_route(HAPROXY_FIXTURE, paths)
+        self.assertIn("default_backend ws_ssh_bridge", updated)
+        self.assertEqual(manager.remove_haproxy_vless_ws_route(updated, paths), HAPROXY_FIXTURE)
+        # Per-client limit covers the shared path, so it counts 80 and 443 together.
+        snippet = manager.render_client_nginx_snippet(state, clients)
+        self.assertEqual(snippet.count("location = {} ".format(CLIENT_TROJAN_PATH)), 1)
+        self.assertIn('"{}" trojan_key_0123456789;'.format(CLIENT_TROJAN_PATH),
+                      manager.render_nginx_limits_file(state, clients))
+
+    def test_legacy_vless_only_port80_route_is_recognised_and_migrated(self):
+        state = trojan_state()
+        clients = {"full": sample_client(), "tj": trojan_client()}
+        legacy = manager.inject_haproxy_vless_ws_route(HAPROXY_FIXTURE, [CLIENT_VLESS_PATH])
+        start, end = manager._haproxy_section_bounds(legacy, "frontend port_80_edge")
+        self.assertEqual(
+            manager._installed_cleartext_route_paths(state, clients, legacy[start:end]),
+            [CLIENT_VLESS_PATH],
+        )
+        migrated = manager.replace_haproxy_vless_ws_route(
+            legacy, [CLIENT_VLESS_PATH], manager._cleartext_route_paths(state, clients))
+        start, end = manager._haproxy_section_bounds(migrated, "frontend port_80_edge")
+        self.assertEqual(
+            manager._installed_cleartext_route_paths(state, clients, migrated[start:end]),
+            [CLIENT_VLESS_PATH, CLIENT_TROJAN_PATH],
+        )
+        self.assertEqual(migrated.count(manager.HAPROXY_ROUTE_MARKER), 1)
+        self.assertIsNone(manager._installed_cleartext_route_paths(
+            state, clients, HAPROXY_FIXTURE))
+        # Older releases used a fixed 256-byte payload ACL; it is recognised and replaced
+        # by the whole-buffer form so short (<256 byte) WebSocket requests still match.
+        paths = manager._cleartext_route_paths(state, clients)
+        new_route = manager.render_haproxy_vless_ws_route(paths)
+        self.assertIn("req.payload(0,0) -m reg", new_route)
+        old256 = HAPROXY_FIXTURE.replace(
+            "    tcp-request inspect-delay 500ms\n",
+            "    tcp-request inspect-delay 500ms\n"
+            + manager.render_haproxy_vless_ws_route([CLIENT_VLESS_PATH, "/mxws-other_0123456789abcdef"], True), 1)
+        self.assertIn("req.payload(0,256) -m reg", old256)
+        legacy256 = manager.inject_haproxy_vless_ws_route(HAPROXY_FIXTURE, [CLIENT_VLESS_PATH])
+        legacy256 = manager.remove_haproxy_vless_ws_route(legacy256, [CLIENT_VLESS_PATH])
+        two = {"full": sample_client(), "tj": trojan_client()}
+        with_old = manager.inject_haproxy_vless_ws_route(HAPROXY_FIXTURE, paths).replace(
+            new_route, manager.render_haproxy_vless_ws_route(paths, True))
+        start, end = manager._haproxy_section_bounds(with_old, "frontend port_80_edge")
+        self.assertEqual(manager._installed_cleartext_route(state, two, with_old[start:end]), (paths, True))
+        upgraded = manager.replace_haproxy_vless_ws_route(with_old, paths, paths, True)
+        self.assertIn(new_route, upgraded)
+        self.assertNotIn("req.payload(0,256)", upgraded)
+
+    def test_legacy_tls_only_trojan_snippet_is_accepted_for_migration(self):
+        state = trojan_state()
+        clients = {"full": sample_client(), "tj": trojan_client(max_connections=3)}
+        legacy = manager.render_client_nginx_snippet(state, clients, legacy=True)
+        current = manager.render_client_nginx_snippet(state, clients)
+        self.assertIn("location = {} {{\n    if ($scheme != https)".format(CLIENT_TROJAN_PATH), legacy)
+        self.assertNotIn("location = {} {{\n    if ($scheme != https)".format(CLIENT_TROJAN_PATH), current)
+        self.assertEqual(legacy.replace("    if ($scheme != https) { return 404; }\n", ""),
+                         current.replace("    if ($scheme != https) { return 404; }\n", ""))
+        # VLESS-WS-TLS stays TLS-only in both layouts.
+        self.assertIn("location = {} {{\n    if ($scheme != https)".format(CLIENT_VLESS_WS_TLS_PATH), current)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snippet_file = root / "snippet.conf"; limits_file = root / "limits.conf"; haproxy_file = root / "haproxy.cfg"
+            limits_file.write_text(manager.render_nginx_limits_file(state, clients))
+            haproxy_file.write_text(manager.inject_haproxy_vless_ws_route(
+                HAPROXY_FIXTURE, manager._cleartext_route_paths(state, clients, include_trojan=False)))
+            with ExitStack() as stack:
+                for name, value in (("NGINX_SNIPPET", snippet_file), ("NGINX_LIMITS_FILE", limits_file),
+                                    ("HAPROXY_FILE", haproxy_file)):
+                    stack.enter_context(patch.object(manager, name, value))
+                stack.enter_context(patch.object(manager, "_load_json",
+                                                 return_value=manager._expected_config(state, clients)))
+                st = dict(state, client_policy_schema=1)
+                for text in (legacy, current):
+                    snippet_file.write_text(text)
+                    manager._assert_current_config_is_managed(st, clients)
+                snippet_file.write_text(current + "# hand edit\n")
+                with self.assertRaises(manager.XrayManagerError):
+                    manager._assert_current_config_is_managed(st, clients)
+
+    def test_trojan_link_cli_prints_both_or_one(self):
+        links = {"trojan": "trojan://tls", "trojan_ntls": "trojan://ntls"}
+        def fake(username, protocol=None):
+            return links[protocol]
+        import io
+        from contextlib import redirect_stdout
+        for argv, expected in ((["x", "--trojan-link", "u"], "trojan://tls\ntrojan://ntls\n"),
+                               (["x", "--trojan-link", "u", "--tls"], "trojan://tls\n"),
+                               (["x", "--trojan-link", "u", "--ntls"], "trojan://ntls\n")):
+            out = io.StringIO()
+            with patch.object(manager, "client_links", side_effect=fake), patch.object(sys, "argv", argv), redirect_stdout(out):
+                self.assertEqual(manager.main(), 0)
+            self.assertEqual(out.getvalue(), expected)
 
     def test_remove_trojan_client_drops_only_trojan_profile(self):
         state = trojan_state()
